@@ -76,6 +76,11 @@ class AsmError(Exception):
 
 
 
+# the blanks for strip() in source text: without an argument it also takes A0h and 85h, the
+# last bytes of some UTF-8 letters (the text is read as latin-1)
+BLANKS = " \t\r\n\f\v"
+
+
 def readable(text):
     """Source text (read as latin-1, one character per byte) for messages: UTF-8 text
     is shown decoded, other text as it is."""
@@ -93,7 +98,7 @@ def image(mem):
     return lo, bytes(mem.get(a, 0) for a in range(lo, hi + 1))
 
 
-def split_tap(data, name):
+def split_tap(data, name, checksums=True):
     """Blocks of a .tap file: [flag + data + checksum, ...]; checks lengths and checksums."""
     blocks, pos = [], 0
     while pos < len(data):
@@ -104,7 +109,7 @@ def split_tap(data, name):
         check = 0
         for b in body:
             check ^= b
-        if check:
+        if check and checksums:
             raise AsmError(f"{name}: wrong checksum of the block at offset {pos}")
         blocks.append(body)
         pos += 2 + size

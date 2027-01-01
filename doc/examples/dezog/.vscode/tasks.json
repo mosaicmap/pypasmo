@@ -1,0 +1,71 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "pypasmo: hello48",
+            "type": "process",
+            "command": "python",
+            "linux": { "command": "python3" },
+            "osx": { "command": "python3" },
+            "args": [
+                "${workspaceFolder}/../../../run_pypasmo.py",
+                "--sna-48k",
+                "--dbgsym-sld",
+                "hello48.sld",
+                "hello48.asm",
+                "hello48.sna"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "group": "build",
+            "presentation": { "reveal": "silent", "clear": true },
+            "problemMatcher": {
+                "owner": "pypasmo",
+                "fileLocation": [
+                    "relative",
+                    "${workspaceFolder}"
+                ],
+                "pattern": {
+                    "regexp": "^ERROR: (.*):(\\d+): (.*)$",
+                    "file": 1,
+                    "line": 2,
+                    "message": 3
+                }
+            }
+        },
+        {
+            "label": "pypasmo: hello128",
+            "type": "process",
+            "command": "python",
+            "linux": { "command": "python3" },
+            "osx": { "command": "python3" },
+            "args": [
+                "${workspaceFolder}/../../../run_pypasmo.py",
+                "--sna-128k",
+                "--dbgsym-sld",
+                "hello128.sld",
+                "hello128.asm",
+                "hello128.sna"
+            ],
+            "options": {
+                "cwd": "${workspaceFolder}"
+            },
+            "group": "build",
+            "presentation": { "reveal": "silent", "clear": true },
+            "problemMatcher": {
+                "owner": "pypasmo",
+                "fileLocation": [
+                    "relative",
+                    "${workspaceFolder}"
+                ],
+                "pattern": {
+                    "regexp": "^ERROR: (.*):(\\d+): (.*)$",
+                    "file": 1,
+                    "line": 2,
+                    "message": 3
+                }
+            }
+        }
+    ]
+}

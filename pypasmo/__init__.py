@@ -31,7 +31,7 @@ From Python:
 Parts: lexer, expr (expressions), z80 (instructions), assembler, out_spectrum and
 out_other (output formats), cli (command line, listing, symbol files).
 """
-__version__ = "0.7.0b1"          # the only place with the version (pyproject.toml reads it)
+__version__ = "0.7.0b2"          # the only place with the version (pyproject.toml reads it)
 PASMO_VERSION = "0.5.5"         # the Pasmo version pypasmo is based on
 # set before the imports below: cli.py reads them
 

@@ -103,6 +103,7 @@ How to try each file in an emulator is on the machine pages.
 |---|---|---|
 | <nobr>ZX Spectrum 48K</nobr>, +3 | `tests/output_formats/zx_spectrum/hello_spectrum.asm` | `hello_spectrum.tap`, `.tzx`, `.pzx`, `.sna`, `.z80`, `.dsk` |
 | <nobr>ZX Spectrum 128K</nobr> | `tests/output_formats/zx_spectrum/hello_spectrum128.asm` | `hello_spectrum128.tap`, `.tzx`, `.pzx`, `.sna`, `.z80` |
+| <nobr>ZX Spectrum 128K</nobr> with a loading screen | `tests/output_formats/zx_spectrum/hello_screen128.asm` | `hello_screen128.tap` |
 | ZX81 | `tests/output_formats/zx81/hello_zx81.asm` | `hello_zx81.p` |
 | <nobr>Amstrad CPC</nobr> | `tests/output_formats/cpc/hello_cpc.asm` | `hello_cpc.bin`, `.cdt`, `hello_cpc_bas.cdt`, `hello_cpc.dsk`, `hello_cpc6128.sna`, `hello_cpc464.sna` |
 | MSX | `tests/output_formats/msx/hello_msx.asm`, `hello_msx_rom.asm` | `hello_msx.cas`, `hello_msx.dsk`, `hello_msx_rom.rom` |

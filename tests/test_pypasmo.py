@@ -4,11 +4,20 @@ The expected values are computed by hand from the Pasmo documentation and source
 they are not copied from pypasmo output.
 """
 import contextlib
+import importlib.util
 import io
+import json
+import math
+import os
+import random
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
+import wave
+import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -128,6 +137,63 @@ class Expressions(unittest.TestCase):
     def test_division_by_zero(self):
         with self.assertRaises(pypasmo.AsmError):
             code(" db 1/0\n")
+
+    def test_unary_minus_warning(self):
+        # the value is as in Pasmo, -X-1 = -(X-1); X = 3
+        for e, value, text in [
+                ("-X-1", 0xFFFE, "-X-1 is -(X-1) as in Pasmo; write 0-X-1, or -(X-1) if you mean it"),
+                ("-X+1", 0xFFFC, "-X+1 is -(X+1)"), ("-5+X", 0xFFF8, "-5+X is -(5+X)"),
+                ('-&0F+$10-%11+"a"', 0xFF83, '-&0F+$10-%11+"a" is -(&0F+$10-%11+"a")'),
+                ("-X*2+1", 0xFFF9, "-X*2+1 is -(X*2+1)"), ("-(X)-1", 0xFFFE, "-(X)-1 is -((X)-1)"),
+                ("-X = 3", 1, "-X=3 is -(X=3)"), ("-X mod 2-1", 0, "-X mod 2-1 is -(X mod 2-1)"),
+                ("2*(-X-1)", 0xFFFC, "-X-1 is -(X-1)"), ("5 and -X-1", 4, "-X-1 is -(X-1)")]:
+            with self.subTest(e):
+                a = asm(f"X equ 3\n dw {e}\n")
+                self.assertEqual(pypasmo.image(a.mem)[1], bytes([value & 0xFF, value >> 8]))
+                self.assertEqual(len(a.warnings), 1)
+                self.assertTrue(a.warnings[0].startswith("<source>:2: warning: " + text), a.warnings[0])
+        with self.assertRaisesRegex(pypasmo.AsmError, "0-X-1"):
+            asm("X equ 3\n ld a,-X-1\n", werror=True)
+
+    def test_complement_warning(self):
+        # ~X+1 = ~(X+1) as in Pasmo; X = 3; other: the value of the form to write for (~X)+1
+        for e, value, text, form, other in [
+                ("~X+1", 0xFFFB, "~X+1 is ~(X+1)", "0+(~X)+1", 0xFFFD),
+                ("~X*2", 0xFFF9, "~X*2 is ~(X*2)", "0+(~X)*2", 0xFFF8),
+                ("~X<<1", 0xFFF9, "~X<<1 is ~(X<<1)", "0+(~X)<<1", 0xFFF8),
+                ("~X = 3", 0, "~X=3 is ~(X=3)", "0+(~X)=3", 0),
+                ("~(X)-1", 0xFFFD, "~(X)-1 is ~((X)-1)", "0+(~(X))-1", 0xFFFB),
+                ("NOT X-1", 0xFFFD, "NOT X-1 is NOT (X-1)", "0+(NOT X)-1", 0xFFFB)]:
+            with self.subTest(e):
+                a = asm(f"X equ 3\n dw {e}\n")
+                self.assertEqual(pypasmo.image(a.mem)[1], bytes([value & 0xFF, value >> 8]))
+                self.assertEqual(len(a.warnings), 1)
+                self.assertTrue(a.warnings[0].startswith(f"<source>:2: warning: {text} as in Pasmo; write {form}, or "),
+                                a.warnings[0])
+                b = asm(f"X equ 3\n ld hl,{form}\n")
+                self.assertEqual((pypasmo.image(b.mem)[1], b.warnings), (bytes([0x21, other & 0xFF, other >> 8]), []))
+        for e in ("~X", "~(X+1)", "NOT (X+1)", "~X and 7", "~X | 1", "NOT X = 5", "NOT X < 5", "NOT 1 SHL X",
+                  "~~X+1", "-~X+1", "~-X+1", "!X = 0"):
+            with self.subTest(e):
+                self.assertEqual(asm(f"X equ 3\n dw {e}\n").warnings, [])
+
+    def test_unary_minus_without_a_warning(self):
+        for e in ("-X", "-X*2", "-X/2", "-(X-1)", "(-X)-1", "0-X-1", "-X and 7", "-X ? 1 : 2", "-(X-1)*2",
+                  "X-1", "+X-1", "--X+1"):
+            with self.subTest(e):
+                self.assertEqual(asm(f"X equ 3\n dw {e}\n").warnings, [])
+        a = asm("X equ 3\n ld a,(ix-X+1)\n")           # IX-2, not a unary minus
+        self.assertEqual((pypasmo.image(a.mem)[1], a.warnings), (h("DD 7E FE"), []))
+
+    def test_not_before_a_comparison_or_nul_without_a_warning(self):
+        # NOT X = Y+1 is NOT (X = Y+1) and NUL takes the rest of the line: both are usual; X = 3
+        for e, value in (("NOT X = 2+1", 0), ("NOT X < 5-1", 0), ("NOT $ > 100h-1", 0xFFFF),
+                         ("NOT NUL X+1", 0xFFFF), ("NOT NUL -5", 0xFFFF)):
+            with self.subTest(e):
+                a = asm(f"X equ 3\n dw {e}\n")
+                self.assertEqual((pypasmo.image(a.mem)[1], a.warnings), (bytes([value & 0xFF, value >> 8]), []))
+        # the + before the comparison belongs to X
+        self.assertEqual(len(asm("X equ 3\n dw NOT X+1 = 5\n").warnings), 1)
 
     def test_unary_after_binary_rejected(self):
         with self.assertRaises(pypasmo.AsmError):     # Pasmo 0.5.5 rejects it too
@@ -403,6 +469,29 @@ class Instructions(unittest.TestCase):
         self.assertEqual(code(" ld a,ixh\n ld iyl,5\n sll b\n sll (ix+1)\n"),
                          h("DD 7C FD 2E 05 CB 30 DD CB 01 36"))
 
+    def test_undocumented_store_forms(self):
+        # RLC (IX+d),r / RES n,(IX+d),r: the result also goes to r; the opcode after the
+        # offset is the one of RLC r / RES n,r (06h with (HL) = no register)
+        for src, expected in (("rlc (ix+1),b", "DD CB 01 00"), ("rrc (iy-1),c", "FD CB FF 09"),
+                              ("rl (ix+2),d", "DD CB 02 12"), ("rr (ix+2),e", "DD CB 02 1B"),
+                              ("sla (ix+0),h", "DD CB 00 24"), ("sra (iy+7Fh),l", "FD CB 7F 2D"),
+                              ("sll (ix-80h),a", "DD CB 80 37"), ("srl [ix+3],a", "DD CB 03 3F"),
+                              ("rlc (ix),b", "DD CB 00 00"),
+                              ("res 0,(ix+1),b", "DD CB 01 80"), ("res 7,(iy+1),a", "FD CB 01 BF"),
+                              ("set 0,(ix+1),h", "DD CB 01 C4"), ("set 1+2,(ix-12+13),l", "DD CB 01 DD")):
+            with self.subTest(src):
+                a = asm(f" {src}\n")
+                self.assertEqual(pypasmo.image(a.mem)[1], h(expected))
+                self.assertEqual(len(a.warnings), 1)                 # not in Pasmo
+                self.assertIn("not supported by Pasmo", a.warnings[0])
+                self.assertEqual([x[2] for x in a.listing if x[1]], ["23"])       # T-states
+        for bad in ("rlc (ix+1),ixh", "rlc (ix+1),(hl)", "rlc (ix+1),(ix+1)", "rlc (ix+1),5", "rlc (ix+1),bc",
+                    "rlc (hl),b", "rlc b,c", "rlc (ix+1),b,c", "bit 0,(ix+1),b", "res 0,(hl),b", "res 0,b,c",
+                    "set 8,(ix+1),b", "set 0,(ix+1),i", "set 0,(ix+300),b"):
+            with self.subTest(bad):
+                with self.assertRaises(pypasmo.AsmError):
+                    code(f" {bad}\n")
+
     def test_extensions_warn(self):
         a = asm(" out (c),0\n in f,(c)\n")
         self.assertEqual(pypasmo.image(a.mem)[1], h("ED 71 ED 70"))
@@ -585,10 +674,6 @@ class PasmoCompatibility(unittest.TestCase):
         with self.assertRaises(pypasmo.AsmError) as e:
             pypasmo.output_bytes(asm(" org 8000h\n ret\n bank 1\n org 0C000h\n nop\n"), "tap", "x")
         self.assertIn("(--tap-128k, --tap-wloader-128k, --tzx-128k, ", str(e.exception))
-        with self.assertRaises(pypasmo.AsmError) as e:
-            pypasmo.output_bytes(asm(' org 8000h\n ret\n tape_block "a",8000h,1\n'), "tap128", "x")
-        self.assertIn("--tap-128k (use --tap-48k, --tap-wloader-48k, --tzx-48k, --tzx-wloader-48k, "
-                      "--pzx-48k or --pzx-wloader-48k)", str(e.exception))
         self.assertIn("Blocks of --tap-128k / --tap-wloader-128k",
                       pypasmo.memmap_text(asm(" org 8000h\n ret\n bank 1\n org 0C000h\n nop\n")))
 
@@ -679,6 +764,14 @@ class ForkExtensions(unittest.TestCase):
                       + val(32768) + b"\r", basic)
         self.assertNotIn(b"\xE2", basic)                                 # no STOP, no line 70
         self.assertNotIn(b"\x00\x46", basic)
+
+    def test_tapbas128_stack_is_not_in_the_paged_memory(self):
+        # all the code above C000h: CLEAR D000h-1 would put the Basic stack into bank 0 at
+        # C000h-FFFFh and paging bank 1 in would take it away
+        src = " org 0D000h\nst: ret\n bank 1\n org 0D000h\nb1: db 1\n{} end st\n"
+        for blocks in ("", ' tape_block "b1", b1, 1\n tape_block "st", st, 1\n'):
+            with self.subTest(blocks):
+                self.assertIn(b'\xFD\xB0"49151"', pypasmo.output_bytes(asm(src.format(blocks)), "tapbas128", "x"))
 
     def test_tap128_same_byte_twice_is_an_error(self):
         # 8000h and BANK 2 at C000h are the same byte of bank 2 (as for the 128K snapshots)
@@ -916,6 +1009,73 @@ class LocalLabels(unittest.TestCase):
             code(src)
         a = asm(src, pasmo_syntax=True)                           # Pasmo: .x is a normal name
         self.assertEqual((pypasmo.image(a.mem)[1], a.symbols[".x"]), (h("00 00 C3 01 00"), 1))
+
+
+class LongTapeBlock(unittest.TestCase):
+    def test_longest_block(self):
+        # the length of a .tap block has 16 bits and counts also the flag and the checksum
+        for fmt in ("tap", "tapbas", "tzx", "pzx-48k", "tap128", "tzx-wloader-128k"):
+            with self.subTest(fmt):
+                pypasmo.output_bytes(asm(" org 1\n ds 65533,1\n"), fmt, "x")
+                for src in (" org 1\n ds 65534,1\n", ' org 8000h\n ret\n tape_block "a",1,65535\n'):
+                    with self.assertRaisesRegex(pypasmo.AsmError, "65533"):
+                        pypasmo.output_bytes(asm(src), fmt, "x")
+
+
+class UnusedSymbols(unittest.TestCase):
+    """--warn-unused (pypasmo extension; Pasmo always warns "Var X is never used")."""
+
+    def unused(self, src, **opts):
+        found = [re.fullmatch(r"<source>:(\d+): warning: (.*) is never used", w)
+                 for w in asm(src, warn_unused=True, **opts).warnings]
+        return [(int(m[1]), m[2]) for m in found]
+
+    def test_labels_and_constants(self):
+        src = (" org 8000h\nstart: ld a,k1\nloop: djnz loop\ndead: ret\n"
+               "k1 equ 5\nk2 equ 6\nv1 defl 1\nv1 defl 2\n end start\n")
+        self.assertEqual(self.unused(src), [(4, "label dead"), (6, "symbol k2"), (7, "symbol v1")])
+        self.assertEqual(asm(src).warnings, [])                   # only with the option
+        with self.assertRaisesRegex(pypasmo.AsmError, "label dead is never used"):
+            asm(src, warn_unused=True, werror=True)
+
+    def test_what_is_a_use(self):
+        for src in ("k1 equ 1\n ifdef k1\n nop\n endif\n", "k1 equ 1\n db defined k1\n",
+                    " ifndef k1\nk1 equ 1\n endif\n",            # against a double INCLUDE
+                    "k1 equ 1\n db 0 && k1\n",                   # not evaluated, but it is there
+                    " org 0C000h\nl1: nop\n db bank_of l1\n", 'l1: nop\n tape_block "x",l1,1\n',
+                    " public l1\nl1: nop\n", " jp l1\nl1: nop\n"):
+            with self.subTest(src):
+                self.assertEqual(self.unused(src), [])
+        self.assertEqual(self.unused("l1: nop\n if 0\n jp l1\n endif\n"), [(1, "label l1")])
+        self.assertEqual(self.unused("l1: nop\n jp L1\n public l2\nL2: nop\n", nocase=True), [])
+
+    def test_not_reported(self):
+        self.assertEqual(self.unused(" nop\n", predefined={"DEBUG": 1}), [])
+        self.assertEqual(self.unused(" struct pt\nx1: db 0\ny1: db 0\n ends\n"), [])
+        self.assertEqual(self.unused(" rept 2, cnt\n nop\n endm\n"), [])
+
+    def test_local_labels(self):
+        self.assertEqual(self.unused("main: jp main\n.x1: nop\n.x2: jr .x2\n"), [(2, "label main.x1")])
+        self.assertEqual(self.unused(" proc\n local l1\nl1: nop\n endp\n"), [(3, "label l1")])
+        self.assertEqual(self.unused("_a1: nop\n", alocal=True), [(1, "label _a1")])
+
+    def test_macro_label_is_reported_once(self):
+        # line 3 is in the macro; a label is unused when no expansion uses it
+        mac = "mm macro p1\n local l1\nl1: nop\n if p1\n jr l1\n endif\n endm\n"
+        self.assertEqual(self.unused(mac + " mm 0\n mm 0\n"), [(3, "label l1")])
+        self.assertEqual(self.unused(mac + " mm 0\n mm 1\n"), [])
+
+    def test_command_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, out = Path(d, "u.asm"), Path(d, "u.bin")
+            src.write_text("dead: nop\n", encoding="utf-8")
+            self.assertNotIn("warning", run_main(str(src), str(out))[2])
+            rc, _, err = run_main("--warn-unused", str(src), str(out))
+            self.assertEqual((rc, out.read_bytes()), (0, b"\0"))
+            self.assertIn("u.asm:1: warning: label dead is never used", err)
+            self.assertEqual(run_main("--warn-unused", "--werror", str(src), str(out))[0], 1)
+            # --prl assembles twice: still one warning
+            self.assertEqual(run_main("--prl", "--warn-unused", str(src), str(out))[2].count("never used"), 1)
 
 
 class StringDirectives(unittest.TestCase):
@@ -1348,6 +1508,200 @@ class ReviewCore(unittest.TestCase):
         self.assertEqual(code(" if 1\n nop\n else ; a comment\n halt\n endif ; end\n"), h("00"))
 
 
+class ReviewFuzz(unittest.TestCase):
+    """Bugs found by comparing random sources with the real Pasmo 0.5.5 (2026-12-23)."""
+
+    def test_ifb_elseif_with_a_reserved_word(self):
+        # the argument may start with a register, an operator, an instruction ...
+        src = "chk macro v\n ifb v\n db 0\n else\n db 1\n endif\n ifnb v\n db 2\n endif\n endm\n chk {}\n"
+        for arg in ("hl", "a", "af'", "nop", "(hl)", "nz", "not 1"):
+            with self.subTest(arg):
+                self.assertEqual(code(src.format(arg)), h("01 02"))
+        for cond in ("defined x", "not 0", "low x", "nul"):
+            with self.subTest(cond):
+                self.assertEqual(code(f"x equ 1\n if 0\n db 1\n elseif {cond}\n db 2\n endif\n"), h("02"))
+        self.assertEqual(code("elseif nop\n db 1\n"), h("00 01"))         # still a label
+
+    def test_macro_arguments_af_and_escaped_quote(self):
+        self.assertEqual(code("m1 macro p1,p2\n ex af,p1\n db p2\n endm\n m1 af',5\n"), h("08 05"))
+        self.assertEqual(code('m1 macro p1,p2\n db p2,p1\n endm\n m1 "a\\",b",2\n'), h("02 61 22 2C 62"))
+        self.assertEqual(code(" irp x,af',2\n nop\n endm\n"), h("00 00"))
+
+    def test_macro_parameter_after_an_operator(self):
+        self.assertEqual(code("m1 macro v\n db 7&v,7%v,7&&v,0||v\n endm\n m1 5\n"), h("05 02 FF FF"))
+        # '$' in a name does not count, also in a parameter
+        self.assertEqual(code("m1 macro v1\n db v$1,1+v1$\n endm\n m1 5\n"), h("05 06"))
+        # a value after '$' is not a part of a number
+        with self.assertRaises(pypasmo.AsmError):
+            code("m1 macro v\n dw $v\n endm\n m1 5\n")
+        # numbers are not parameters
+        self.assertEqual(code("m1 macro ad,e1\n db $ad,&ad,#e1,0ADh\n endm\n m1 5,6\n"), h("AD AD E1 AD"))
+
+    def test_paste_operator_not_in_strings(self):
+        self.assertEqual(code("m1 macro v\n db \"a ## b\",'c##d'\n endm\n m1 5\n"),
+                         h("61 20 23 23 20 62 63 23 23 64"))
+        self.assertEqual(code("m1 macro v\nlb ## v: nop\n dw lb##v\n endm\n m1 5\n"), h("00 00 00"))
+
+    def test_paste_operator_with_blanks_makes_a_number(self):
+        # the blanks around '##' do not count, also after the prefix of a number
+        for line in ("$##v", "$ ## v", "$## v", "$ ##v", "# ## v", "&H ## v", "& ## v"):
+            with self.subTest(line):
+                self.assertEqual(code(f"m1 macro v\n db {line}\n endm\n m1 FF\n"), h("FF"))
+        self.assertEqual(code("m1 macro v\n db % ## v\n endm\n m1 101\n"), h("05"))
+
+    def test_paste_operator_in_irp_in_a_macro(self):
+        # the parameters of the macro first, then the one of IRP, then '##'
+        src = "m1 macro v\n irp w,za,zb\n db {}\n endm\n endm\nlbza equ 1\nlbzb equ 2\n m1 lb\n"
+        for line in ("lb##w", "v##w", "v ## w"):
+            with self.subTest(line):
+                self.assertEqual(code(src.format(line)), h("01 02"))
+        self.assertEqual(code("m1 macro v\n irp w,1,2\n irp x1,3,4\n db 0 ## v ## w ## x1 ## h\n endm\n endm\n endm\n"
+                              " m1 0\n"), h("13 14 23 24"))
+
+    def test_dg_pattern_in_a_macro(self):
+        # '##' in the pattern are two ones, not the operator that joins; 11000011 = C3h, 00001111 = 0Fh
+        for src in ("m1 macro\n dg {}\n endm\n m1\n", " irp w,1\n dg {}\n endm\n", " rept 1\n dg {}\n endm\n",
+                    "m1 macro v\n irp w,1\n dg {}\n endm\n endm\n m1 5\n"):
+            for pattern in ("##....## ....####", "## .... ##....####", '"##....##....####"'):
+                with self.subTest(src, pattern=pattern):
+                    self.assertEqual(code(src.format(pattern)), h("C3 0F"))
+        # before DG it still joins, and a parameter can be a part of the pattern
+        self.assertEqual(code("m1 macro v,w\nlb##v: dg ##.. w ; ##\n dw lb##v\n endm\n m1 5,####\n"), h("CF 00 00"))
+
+    def test_doubled_number_prefix(self):
+        for bad in ("0x0x10", "&H0x10", "&X0b1", "0o7o", "&O0o7"):
+            with self.subTest(bad):
+                with self.assertRaises(pypasmo.AsmError):
+                    code(f" dw {bad}\n")
+
+    def test_dollar_at_the_start_of_a_number(self):
+        self.assertEqual(code(" dw #$1F, &H$1F, #$$1$F\n"), h("1F 00 1F 00 1F 00"))
+
+    def test_line_number_alone_and_in_struct(self):
+        self.assertEqual(code("10\n20 db 1\n30;x\n"), h("01"))
+        a = asm("10 struct pt\n20 x1 db 0\n30 y1 dw 0\n40 ends\n50 db pt\n")
+        self.assertEqual([a.symbols[k] for k in ("pt.x1", "pt.y1", "pt")], [0, 1, 3])
+
+    def test_dw_question_mark(self):
+        a = asm(" db 1\n dw ?,1234h\n")               # like DB ?: only skipped
+        self.assertEqual(a.mem, {0: 1, 3: 0x34, 4: 0x12})
+
+    def test_unexpected_operands(self):
+        for bad in (" ds 2,1,3\n", " in f+1,(c)\n", " in f 1,(c)\n"):
+            with self.subTest(bad):
+                with self.assertRaises(pypasmo.AsmError):
+                    code(bad)
+
+    def test_label_before_if(self):
+        a = asm(" nop\nl1: if 1\n nop\nl2: endif\nl3 ifdef l1\n nop\n endif\n if 0\nl4: if 1\n endif\n endif\n dw l3\n")
+        self.assertEqual([a.symbols.get(k) for k in ("l1", "l2", "l3", "l4")], [1, 2, 2, None])
+        with self.assertRaises(pypasmo.AsmError):       # Pasmo: Unexpected 'ELSE'
+            code(" if 1\nl1 else\n endif\n")
+        self.assertEqual(code(" if 0\nl1 else\n nop\n endif\n"), h("00"))      # as in Pasmo
+
+    def test_label_before_ifb_and_elseif(self):
+        # the same as with IF and ELSE; before, a skipped "l1: elseif 1" left its branch out silently
+        a = asm("m1 macro v\n nop\nl1: ifb v\n db 1\n endif\nl2 ifnb v\n db 2\n endif\n dw l1,l2\n endm\n m1\n")
+        self.assertEqual(pypasmo.image(a.mem)[1], h("00 01 01 00 02 00"))
+        for label in ("l1: ", "l1 "):
+            with self.subTest(label):
+                self.assertEqual(code(f" if 0\n db 1\n{label}elseif 1\n db 2\n endif\n db 9\n"), h("02 09"))
+                self.assertEqual(code(f" if 0\n{label}ifb <>\n db 1\n endif\n db 2\n endif\n db 9\n"), h("09"))
+                with self.assertRaisesRegex(pypasmo.AsmError, "label before ELSEIF"):
+                    code(f" if 1\n db 1\n{label}elseif 1\n db 2\n endif\n")
+        # still names: of labels in expressions and of macros
+        self.assertEqual(code("elseif: nop\nifb equ 5\n assert elseif = 0\n db ifb\n"), h("00 05"))
+        self.assertEqual(code("ifb macro v\n db v\n endm\nl1: ifb 7\nl2 ifb 8\n"), h("07 08"))
+
+    def test_bom_and_semicolon_in_a_file_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "a;b.bin").write_bytes(b"\x07")
+            Path(d, "c;d.asm").write_bytes(b"\xef\xbb\xbf db 2\n")
+            src = Path(d, "u.asm")
+            src.write_bytes(b'\xef\xbb\xbf db 1 ; UTF-8 with BOM\n include "c;d.asm" ; x\n incbin "a;b.bin" ; y\n')
+            a = pypasmo.Assembler()
+            a.assemble(str(src))
+            self.assertEqual(pypasmo.image(a.mem)[1], h("01 02 07"))
+
+    def test_output_outside_the_console_code_page(self):
+        # a character that the console / pipe can not show is '?', not a traceback
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "u.asm").write_text(' display "a\u2192b"\n nop\n', encoding="utf-8")
+            r = subprocess.run([sys.executable, str(HERE.parent / "run_pypasmo.py"), "u.asm", "u.bin"], cwd=d,
+                               capture_output=True, env={**os.environ, "PYTHONIOENCODING": "ascii"})
+            self.assertEqual((r.returncode, b"Traceback" in r.stderr), (0, False))
+            self.assertRegex(r.stdout, rb"a\?+b")
+
+
+class ReviewText(unittest.TestCase):
+    """Bugs found in the review of 2026-12-29: letters outside ASCII, names of files."""
+
+    def test_debug_files_keep_the_bytes_of_the_source(self):
+        # a comment with a letter outside latin-1 was a Python traceback and an empty file
+        src = " org 8000h\nstart: nop ; \u017elu\u0165 LOGPOINT \u0159\n ret ; \u0160\n"
+        with tempfile.TemporaryDirectory() as d:
+            for enc in ("utf-8", "cp1250"):
+                with self.subTest(enc):
+                    Path(d, "a.asm").write_bytes(src.encode(enc))
+                    rc, _, err = run_main("--dbgsym-list", f"{d}/a.list", "--dbgsym-sld", f"{d}/a.sld",
+                                          "--lst", f"{d}/a.lst", f"{d}/a.asm", f"{d}/a.bin")
+                    self.assertEqual(rc, 0, err)
+                    lst, sld, listing = (Path(d, f"a.{e}").read_bytes() for e in ("list", "sld", "lst"))
+                    self.assertIn("8000 00  start: ; start: nop ; \u017elu\u0165 LOGPOINT \u0159".encode(enc), lst)
+                    self.assertIn("|32768|K|; \u017elu\u0165 LOGPOINT \u0159".encode(enc), sld)
+                    # the second byte of the UTF-8 "\u0160" is A0h, a blank in latin-1: it was cut off
+                    self.assertIn("8001 C9  ; ret ; \u0160".encode(enc), lst)
+                    self.assertIn(" ret ; \u0160  ;10T".encode(enc), listing)
+
+    def test_messages_end_with_a_letter_outside_ascii(self):
+        with self.assertRaises(pypasmo.AsmError) as e:
+            asm(" .error konec \u0160\n")
+        self.assertIn(": .ERROR konec \u0160\n    .error konec \u0160", str(e.exception))
+        self.assertIn("warning: konec \u0105", asm(" .warning konec \u0105\n").warnings[0])
+
+    def test_file_names_outside_ascii(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "p\u0159\u00edloha.asm").write_bytes(b" db 7\n")
+            Path(d, "\u010d.bin").write_bytes(b"abc")
+            main = Path(d, "a.asm")
+            main.write_text(' include "p\u0159\u00edloha.asm"\n incbin "\u010d.bin",1\n incbin \u010d.bin\n',
+                            encoding="utf-8")
+            a = pypasmo.Assembler()
+            self.assertEqual(pypasmo.image(a.assemble(main))[1], b"\x07bcabc")
+            main.write_text(' incbin "\u0161.bin"\n', encoding="utf-8")
+            with self.assertRaisesRegex(pypasmo.AsmError, "file \u0161.bin not found"):
+                pypasmo.Assembler().assemble(main)
+
+    def test_file_name_without_quotes_is_free_text(self):
+        # as Pasmo: the name goes to the first blank and is not read as numbers, strings ...
+        with tempfile.TemporaryDirectory() as d:
+            main = Path(d, "a.asm")
+            for name in ("99zz", "70000", "it's", "a{b}", "a^b", "\u010d"):
+                with self.subTest(name):
+                    Path(d, name + ".bin").write_bytes(b"abc")
+                    Path(d, name + ".inc").write_bytes(b" db 7\n")
+                    main.write_text(f" incbin {name}.bin ; c\nl1:incbin {name}.bin ,1,1\n include {name}.inc ; c\n"
+                                    f"l2: include {name}.inc\n if 0\n incbin {name}.bin\n endif\n", encoding="utf-8")
+                    a = pypasmo.Assembler()
+                    self.assertEqual(pypasmo.image(a.assemble(main))[1], b"abcb\x07\x07")
+            with self.assertRaisesRegex(pypasmo.AsmError, r"file gfx\\none\.bin not found"):
+                asm(" incbin gfx\\none.bin\n")
+
+    def test_block_names_in_messages(self):
+        a = asm(' org 0C000h\n bank 1\n nop\n tape_block "\u0159eka",0C000h,1\n')
+        with self.assertRaisesRegex(pypasmo.AsmError, 'TAPE_BLOCK "\u0159eka"'):
+            pypasmo.tap128(a, "x", False)
+        a = asm(' org 0C000h\n bank 1\n nop\n tape_block "\u0159eka",0C000h,1,1\n')
+        self.assertIn("  bank 1  C000h      1 bytes  \u0159eka", pypasmo.memmap_text(a))
+
+    def test_cr_is_not_a_line_end(self):
+        # as Pasmo: only LF ends a line, a CR inside is a blank (also a vertical tab)
+        with tempfile.TemporaryDirectory() as d:
+            main = Path(d, "a.asm")
+            main.write_bytes(b" db 1 ; c \r db 2\n db 3\r\r\n\x0b db 4\n")
+            self.assertEqual(pypasmo.image(pypasmo.Assembler().assemble(main))[1], h("01 03 04"))
+
+
 class Disks(unittest.TestCase):
     """--dsk-cpc and --dsk-plus3 (pypasmo extension): Extended DSK images, 40 tracks, 1 side,
     9 sectors of 512 bytes, the CP/M file system of Amsdos (DATA format) and +3DOS."""
@@ -1585,6 +1939,126 @@ class TapBlocks(unittest.TestCase):
         self.assertEqual(pypasmo.output_bytes(a, "tzxbas", "x"), pypasmo.tzx(expected))
         self.assertEqual(pypasmo.output_bytes(a, "pzx-wloader-48k", "x"), pypasmo.pzx(expected))
 
+    # main program in bank 2, a loading screen, data in banks 1, 3 and 0
+    SRC128 = (' tape_block_screen "pic"\n tape_block "main", start, 3\n tape_block "lev3", lev3, 2\n'
+              ' tape_block "lev1", lev1+1, 1\n tape_block "low", 0C000h, 1, 0\n'
+              " org 4000h\n ds 6912, 55h\n org 8000h\nstart: ld a,1\n ret\n"
+              " bank 1\n org 0C000h\nlev1: db 10h, 11h\n bank 3\n org 0C000h\nlev3: db 33h, 34h\n"
+              " bank 0\n org 0C000h\n db 7\n end start\n")
+
+    def test_128k_blocks_take_the_bank_of_the_label(self):
+        block = Outputs.block
+        expected = (block(0, self.head(b"pic", 6912, 0x4000)) + block(0xFF, b"\x55" * 6912)
+                    + block(0, self.head(b"main", 3, 0x8000)) + block(0xFF, h("3E 01 C9"))
+                    + block(0, self.head(b"lev3", 2, 0xC000)) + block(0xFF, h("33 34"))
+                    + block(0, self.head(b"lev1", 1, 0xC001)) + block(0xFF, h("11"))
+                    + block(0, self.head(b"low", 1, 0xC000)) + block(0xFF, h("07")))
+        self.assertEqual(pypasmo.output_bytes(asm(self.SRC128), "tap128", "x"), expected)
+        out = pypasmo.output_bytes(asm(self.SRC128), "tapbas128", "x")
+        self.assertTrue(out.endswith(expected))
+        val = lambda n: b'\xB0"' + str(n).encode() + b'"'  # noqa: E731
+        self.assertIn(b"\xFD" + val(32767) + b":", out)            # CLEAR: the screen does not count
+        # the bank of each block in the order on the tape (0 below C000h), 8 = the end
+        self.assertIn(b"\xE4" + b",".join(val(n) for n in (0, 0, 3, 1, 0, 8)) + b"\r", out)
+        # 20 LET a=PEEK 23608: POKE 23739,111 (no "Bytes:" over the picture) ... POKE 23739,244
+        self.assertIn(b"\xF1a=\xBE" + val(23608) + b":\xF4" + val(23739) + b"," + val(111) + b"\r", out)
+        self.assertIn(b",a:\xF4" + val(23739) + b"," + val(244) + b":\xF9\xC0" + val(32768) + b"\r", out)
+
+    def test_128k_loader_without_a_screen(self):
+        # the blocks of --tap-wloader-128k written by hand: the same loader, own names
+        listed = ForkExtensions.SRC128.replace(" end start", (
+            ' tape_block "bank0.tap",0C000h,1,0\n tape_block "bank1.tap",0C000h,1,1\n'
+            ' tape_block "bank2.tap",start,3,BANK_OF start\n tape_block "bank3.tap",0C000h,2,3\n end start'))
+        a = pypasmo.output_bytes(asm(listed), "tapbas128", "x")
+        b = pypasmo.output_bytes(asm(ForkExtensions.SRC128), "tapbas128", "x")
+        self.assertEqual(a, self.replace_basic(b, b'\xB0"2",', b'\xB0"0",'))
+
+    @staticmethod
+    def replace_basic(tap, old, new):
+        """The same tape with a change (of the same length) in the Basic program, block 2."""
+        size = int.from_bytes(tap[21:23], "little")
+        basic = tap[24:22 + size]
+        assert basic.count(old) == 1 and len(old) == len(new)
+        return tap[:21] + Outputs.block(0xFF, basic.replace(old, new)) + tap[23 + size:]
+
+    def test_128k_without_bank_is_the_48k_tape(self):
+        for fmt128, fmt48 in (("tap128", "tap"), ("tapbas128", "tapbas")):
+            for src in (self.SRC, self.SCREEN + " end start\n"):
+                with self.subTest(fmt128):
+                    self.assertEqual(pypasmo.output_bytes(asm(src), fmt128, "x"),
+                                     pypasmo.output_bytes(asm(src), fmt48, "x"))
+
+    def test_128k_block_below_c000h_has_bank_5_and_2(self):
+        # BANK 5 at C000h is the memory at 4000h and BANK 2 the one at 8000h
+        src = (' tape_block_screen "pic"\n tape_block "two", 0A000h, 3\n org 8000h\nst: ret\n org 0A002h\n db 3\n'
+               " bank 5\n org 0C000h\n ds 6912, 55h\n bank 2\n org 0E000h\n db 1, 2\n end st\n")
+        a = asm(src)
+        self.assertEqual(pypasmo.output_bytes(a, "tap128", "x"),
+                         Outputs.block(0, self.head(b"pic", 6912, 0x4000)) + Outputs.block(0xFF, b"\x55" * 6912)
+                         + Outputs.block(0, self.head(b"two", 3, 0xA000)) + Outputs.block(0xFF, h("01 02 03")))
+        self.assertEqual(a.warnings, [])                 # the picture is whole
+        self.assertIn("does not fill", asm(src.replace("6912", "6911")).warnings[0])
+
+    def test_128k_block_over_c000h_continues_in_bank_0(self):
+        src = (' org 0BFFFh\nmain: db 1,2\n bank 1\n org 0C000h\n db 9\n tape_block "main", main, 2\n'
+               ' tape_block "b1", 0C000h, 1, 1\n')
+        out = pypasmo.output_bytes(asm(src), "tap128", "x")
+        self.assertTrue(out.startswith(Outputs.block(0, self.head(b"main", 2, 0xBFFF)) + Outputs.block(0xFF, h("01 02"))))
+
+    def test_label_in_another_page_than_start(self):
+        # the bank of base (8000h) says nothing about base+4000h, and the other way round
+        src = " org 8000h\nbase: ds 4000h, 1\ntop: db 7, 8\n"
+        block = Outputs.block
+        for line, start, data in ((' tape_block "x", base+4000h, 2\n', 0xC000, h("07 08")),
+                                  (' tape_block "x", top-2, 2\n', 0xBFFE, h("01 01")),
+                                  (' tape_block "x", top-4000h, 1\n', 0x8000, h("01"))):
+            for fmt in ("tap", "tap128"):
+                with self.subTest(line, fmt=fmt):
+                    self.assertEqual(pypasmo.output_bytes(asm(src + line), fmt, "x"),
+                                     block(0, self.head(b"x", len(data), start)) + block(0xFF, data))
+        # with BANK: which one is at C000h?
+        src += " bank 1\n org 0C000h\nb1: db 9\n"
+        with self.assertRaisesRegex(pypasmo.AsmError, "which BANK is at C000h"):
+            pypasmo.output_bytes(asm(src + ' tape_block "x", base+4000h, 2\n'), "tap128", "x")
+        self.assertEqual(pypasmo.output_bytes(asm(src + ' tape_block "x", top-2, 2\n'), "tap128", "x"),
+                         block(0, self.head(b"x", 2, 0xBFFE)) + block(0xFF, h("01 01")))
+
+    def test_128k_bank_of_a_label_in_phase(self):
+        # r1 runs at 6000h, its bytes are in bank 1 at C000h
+        src = (" org 8000h\nst: ret\n bank 1\n org 0C000h\n phase 6000h\nr1: db 5,6\n dephase\n"
+               ' tape_block "r", r1-6000h+0C000h, 2\n')
+        self.assertEqual(pypasmo.output_bytes(asm(src), "tap128", "x"),
+                         Outputs.block(0, self.head(b"r", 2, 0xC000)) + Outputs.block(0xFF, h("05 06")))
+
+    def test_128k_errors(self):
+        base = " org 8000h\nst: ret\n bank 1\n org 0C000h\nb1: db 1\n"
+        for line, msg in ((' tape_block "a", 0C000h, 1', "BANK"),              # which bank?
+                          (' tape_block "a", 0C000h, 1, 3', "bank 3"),         # nothing in bank 3
+                          (' tape_block "a", 0C000h, 1, 0', "bank 0"),         # nor in bank 0
+                          (' tape_block "a", st, 1, 1', "bank 2"),             # 8000h is always bank 2
+                          (' tape_block "a", 0C000h, 1, 8', "0..7"),
+                          (' tape_block "a", st, 1, 2, 3', "needs")):
+            with self.subTest(line):
+                with self.assertRaises(pypasmo.AsmError) as e:
+                    pypasmo.output_bytes(asm(base + line + "\n"), "tap128", "x")
+                self.assertIn(msg, str(e.exception))
+        with self.assertRaises(pypasmo.AsmError):                              # BANK needs a 128K tape
+            pypasmo.output_bytes(asm(base + ' tape_block "a", b1, 1\n'), "tap", "x")
+
+    def test_128k_tap_include_and_memmap(self):
+        with tempfile.TemporaryDirectory() as d:
+            own = Outputs.block(0, self.head(b"own", 1, 0xC000)) + Outputs.block(0xFF, h("05"))
+            Path(d, "own.tap").write_bytes(own)
+            src = Path(d, "g.asm")
+            src.write_text(' org 8000h\nst: ret\n bank 1\n org 0C000h\nb1: db 1\n tape_block "b1", b1, 1\n'
+                           ' tap_include own.tap\n tape_block "main", st, 1\n end st\n', encoding="utf-8")
+            a = pypasmo.Assembler()
+            a.assemble(src)
+            out = pypasmo.output_bytes(a, "tapbas128", "x")
+            self.assertIn(own, out)                      # an included CODE block: bank 0
+            self.assertIn(b'\xE4\xB0"1",\xB0"0",\xB0"0",\xB0"8"\r', out)
+        self.assertIn("bank 1  C000h      1 bytes  b1\n", pypasmo.memmap_text(a))
+
     def test_tapbas_without_entry(self):
         POKE, LOAD, SCREEN = h("F4"), h("EF"), h("AA")
         num = self.num
@@ -1714,14 +2188,7 @@ class TapBlocks(unittest.TestCase):
     def test_tape_block_before_its_labels(self):
         # the TAPE_BLOCK lines may be at the start of the source (values from the last pass)
         a = asm(' tape_block "code", start, last - start\n org 8000h\nstart: nop\n ret\nlast:\n')
-        self.assertEqual(a.tape_blocks, [("code", "code", 0x8000, 2)])
-
-    def test_not_with_tap128(self):
-        a = asm(" org 8000h\n ret\n tape_block \"a\", 8000h, 1\n")
-        for fmt in ("tap128", "tapbas128"):
-            with self.subTest(fmt):
-                with self.assertRaises(pypasmo.AsmError):
-                    pypasmo.output_bytes(a, fmt, "x")
+        self.assertEqual(a.tape_blocks, [("code", "code", 0x8000, 2, 2)])       # the last one: the bank
 
     def test_names_not_reserved_and_pasmo_syntax(self):
         self.assertEqual(code("tape_block: db 1\n ld a,tape_block\ntape_block_screen equ 2\n db tape_block_screen\n"),
@@ -2007,6 +2474,18 @@ class Outputs(unittest.TestCase):
                     self.assertEqual(back, tap)
                     self.assertEqual(tags, ["PZXT"] + ["PULS", "DATA", "PAUS"] * (len(tags) // 3))
 
+    def untape(self, data):
+        """The .tap blocks of a .tzx or .pzx tape."""
+        if data[:4] == b"PZXT":
+            return self.pzx_to_tap(data)[0]
+        tap, pos = b"", len(self.TZX)
+        while pos < len(data):
+            self.assertEqual(data[pos:pos + 3], self.STD)
+            size = 2 + int.from_bytes(data[pos + 3:pos + 5], "little")
+            tap += data[pos + 3:pos + 3 + size]
+            pos += 3 + size
+        return tap
+
     def test_128k_tzx_and_pzx_messages(self):
         a = asm(" org 5D00h\nst: ret\n bank 1\n org 0C000h\n db 1\n end st\n")
         pypasmo.output_bytes(a, "pzx-wloader-128k", "x")
@@ -2018,9 +2497,9 @@ class Outputs(unittest.TestCase):
                       a.warnings)
         for fmt in ("tzx-128k", "tzx-wloader-128k", "pzx-128k", "pzx-wloader-128k"):
             with self.subTest(fmt):
-                with self.assertRaises(pypasmo.AsmError) as e:
-                    pypasmo.output_bytes(asm(' org 8000h\n ret\n tape_block "a",8000h,1\n'), fmt, "x")
-                self.assertIn(f"TAPE_BLOCK is not supported with --{fmt}", str(e.exception))
+                a = asm(TapBlocks.SRC128)
+                self.assertEqual(self.untape(pypasmo.output_bytes(a, fmt, "x")),
+                                 pypasmo.output_bytes(a, "tapbas128" if "wloader" in fmt else "tap128", "x"))
         with self.assertRaises(pypasmo.AsmError) as e:
             pypasmo.output_bytes(asm(" org 8000h\n ret\n bank 1\n org 0C000h\n nop\n"), "tzx", "x")
         self.assertIn("(--tap-128k, --tap-wloader-128k, --tzx-128k, --tzx-wloader-128k, --pzx-128k, "
@@ -2259,6 +2738,17 @@ class Snapshot(unittest.TestCase):
                          (" org 5D20h\n ret\n", "sna-128k")):
             with self.subTest(src, fmt=fmt):
                 pypasmo.output_bytes(asm(src), fmt, "")
+
+    def test_snapshot_128k_stack_is_not_in_the_paged_memory(self):
+        # all the code above C000h: RAMTOP is BFFFh, not D000h-1 in bank 0 (as the CLEAR on the tape)
+        src = " org 0D000h\nst: ret\n bank 1\n org 0D000h\nb1: db 11h\n end st\n"
+        sna = pypasmo.output_bytes(asm(src), "sna-128k", "")
+        ram = 27 - 0x4000                                                  # address -> place in the file
+        self.assertEqual(sna[ram + 0x5CB2:ram + 0x5CB4], h("FF BF"))       # RAMTOP
+        sp = int.from_bytes(sna[23:25], "little")
+        self.assertTrue(0xBF00 < sp < 0xC000)
+        self.assertEqual((sna[ram + 0xD000], sna[27 + 0xC000 + 4 + 0x1000]), (0xC9, 0x11))        # banks 0 and 1
+        pypasmo.output_bytes(asm(src), "z80-128k", "")
 
     def test_snapshot_128k_bank_5_and_2(self):
         # banks 5 and 2 are also at 4000h / 8000h: BANK 5 / BANK 2 code goes into them
@@ -2545,6 +3035,35 @@ class Listing(unittest.TestCase):
         self.assertIn(" ret  ;10T\n      ; scr: 32T from the label to RET\n", text)
 
 
+class DezogExample(unittest.TestCase):
+    """doc/examples/dezog/: the VS Code files fit together and the tasks assemble the sources."""
+    DIR = Path(__file__).resolve().parents[1] / "doc" / "examples" / "dezog"
+
+    def test_tasks_make_the_files_of_the_launch_configurations(self):
+        launch = json.loads((self.DIR / ".vscode" / "launch.json").read_text(encoding="utf-8"))
+        tasks = json.loads((self.DIR / ".vscode" / "tasks.json").read_text(encoding="utf-8"))
+        tasks = {t["label"]: t for t in tasks["tasks"]}
+        models = {"ZX48K": 49179, "ZX128K": 131103}                    # the size of the .sna
+        self.assertEqual({c["zsim"]["memoryModel"] for c in launch["configurations"]}, set(models))
+        for c in launch["configurations"]:
+            with self.subTest(c["name"]):
+                task = tasks[c["preLaunchTask"]]
+                script, *args = task["args"]
+                script = script.replace("${workspaceFolder}", str(self.DIR))
+                self.assertTrue(Path(script).samefile(self.DIR.parents[2] / "run_pypasmo.py"))
+                with tempfile.TemporaryDirectory() as d:
+                    for src in self.DIR.glob("*.asm"):
+                        shutil.copy(str(src), d)
+                    p = subprocess.run([sys.executable, script] + args, cwd=d, capture_output=True, text=True)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertNotIn("warning", p.stderr)
+                    self.assertEqual(Path(d, c["load"]).stat().st_size, models[c["zsim"]["memoryModel"]])
+                    sld = Path(d, c["sjasmplus"][0]["path"]).read_text(encoding="utf-8")
+                # only the intended DeZog commands (a comment with one of the words is a command)
+                commands = [x.split("|")[-1].split()[1] for x in sld.splitlines() if "|K|" in x and "KEYWORDS" not in x]
+                self.assertEqual(sorted(commands), ["ASSERTION", "LOGPOINT", "WPMEM"] if "48" in c["load"] else [])
+
+
 class Examples(unittest.TestCase):
     """The ready files in output_formats/zx_spectrum_results/, made from output_formats/zx_spectrum/
     (tried in a ZX Spectrum emulator). hello_spectrum.tap
@@ -2647,6 +3166,7 @@ class Examples(unittest.TestCase):
 
     def test_hello_spectrum128(self):
         self.check("hello_spectrum128.asm", "tapbas128", "hello_spectrum128.tap", "hello_spectrum128.tap")
+        self.check("hello_screen128.asm", "tapbas128", "", "hello_screen128.tap")
         self.check("hello_spectrum128.asm", "tzx-wloader-128k", "hello_spectrum128.tzx", "hello_spectrum128.tzx")
         self.check("hello_spectrum128.asm", "pzx-wloader-128k", "hello_spectrum128.pzx", "hello_spectrum128.pzx")
         # the .tzx / .pzx hold the blocks of the .tap: 1 loader + 2 bank blocks (header + data)
@@ -2708,6 +3228,395 @@ class MultipleErrors(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(err.count("ERROR: e.asm:"), 2, err)
         self.assertIn("ERROR: e.asm:3: undefined symbol x2", err)
+
+
+TAPLIST = HERE.parent / "tools" / "taplist.py"
+
+
+@unittest.skipUnless(TAPLIST.exists(), "tools/ is not in the release")
+class TapList(unittest.TestCase):
+    """tools/taplist.py: the blocks of a .tap file."""
+
+    def run_tool(self, *files):
+        done = subprocess.run([sys.executable, str(TAPLIST), *map(str, files)],
+                              capture_output=True, text=True)
+        return done.returncode, done.stdout.splitlines(), done.stderr
+
+    def test_blocks(self):
+        # a block takes 2 bytes of length, the flag, the data and the checksum: 21 for a header,
+        # 71 + 4 = 75 for the loader, so the next ones are at 96 and 117
+        rc, lines, err = self.run_tool(OUTPUT_FORMATS / "zx_spectrum_results" / "hello_spectrum.tap")
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(lines, [
+            "offset  block",
+            '     0  header  Program         "loader    "  71 bytes, LINE 10, variables at 71',
+            "    21  data    71 bytes",
+            '    96  header  Bytes           "hello     "  138 bytes at 32768',
+            "   117  data    138 bytes"])
+
+    def test_wrong_blocks(self):
+        with tempfile.TemporaryDirectory() as d:
+            tap = Path(d) / "x.tap"
+            # FFh ^ 01h = FEh, not 00h; flag 07h; 9 bytes of length, but only 2 are there
+            tap.write_bytes(h("0300 FF0100  0300 070106  0900 FF01"))
+            self.assertEqual(self.run_tool(tap)[1], [
+                "offset  block",
+                "     0  data    1 bytes  (wrong checksum)",
+                "     5  block   1 bytes, flag 07h",
+                "    10  block of 9 bytes, only 2 in the file"])
+            rc, lines, err = self.run_tool(Path(d) / "none.tap")
+            self.assertEqual((rc, lines, "taplist:" in err), (1, [], True))
+
+
+TAPE2WAV = HERE.parent / "tools" / "tape2wav.py"
+
+
+@unittest.skipUnless(TAPE2WAV.exists(), "tools/ is not in the release")
+class Tape2Wav(unittest.TestCase):
+    """tools/tape2wav.py: tape files to .wav and back. With the rate 3500000 one sample is
+    one T-state, so the lengths of the pulses are the numbers of the tape format."""
+    RESULTS = OUTPUT_FORMATS / "zx_spectrum_results"
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("tape2wav", TAPE2WAV)
+        cls.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.tool)
+
+    def main(self, *args):
+        """Run the tool; return (exit code, stderr)."""
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc = self.tool.main([str(a) for a in args])
+        return rc, err.getvalue()
+
+    def runs(self, data, ext):
+        """[(level, length), ...] of the sound; level L, H or - (silence)."""
+        names = {self.tool.LOW[0]: "L", self.tool.HIGH[0]: "H", self.tool.SILENCE[0]: "-"}
+        sound = self.tool.tape_to_samples(data, ext, 3500000)
+        same = b"|".join(re.escape(bytes([v])) + b"+" for v in names)
+        return [(names[m.group()[0]], len(m.group())) for m in re.finditer(same, sound)]
+
+    def test_tap(self):
+        # flag FFh (data: 3223 pilot pulses), 01h, checksum FEh; 1 = 2x 1710 T, 0 = 2x 855 T
+        runs = self.runs(bytes([3, 0, 0xFF, 0x01, 0xFE]), ".tap")
+        bits = "11111111" "00000001" "11111110"
+        lengths = [2168] * 3223 + [667, 735]
+        for b in bits:
+            lengths += [1710 if b == "1" else 855] * 2
+        self.assertEqual(runs[0], ("-", 1750000))               # 0.5 s before the first block
+        self.assertEqual([n for _, n in runs[1:-2]], lengths)
+        self.assertEqual("".join(v for v, _ in runs[1:5]), "LHLH")
+        # 3223 + 2 + 48 = 3273 pulses from low, the last one low: 1 ms high, then silence
+        self.assertEqual(runs[-2], ("H", 3500))
+        self.assertEqual(runs[-1][0], "-")
+
+    def test_header_has_a_longer_pilot(self):
+        runs = self.runs(bytes([2, 0, 0, 0]), ".tap")
+        self.assertEqual([n for _, n in runs].count(2168), 8063)
+
+    def test_tzx_blocks(self):
+        w = lambda *v: b"".join(x.to_bytes(2, "little") for x in v)       # noqa: E731
+        head = b"ZXTape!\x1A\x01\x14"
+        # 30h text, 12h 3 pulses of 100 T, 13h pulses 200 and 300 T
+        runs = self.runs(head + b"\x30\x02hi" + b"\x12" + w(100, 3) + b"\x13\x02" + w(200, 300), ".tzx")
+        self.assertEqual(runs[1:6], [("L", 100), ("H", 100), ("L", 100), ("H", 200), ("L", 300)])
+        # 24h / 25h: the pulses 2x; 20h: pause 2 ms = 1 ms of the next level, 1 ms of silence
+        runs = self.runs(head + b"\x24" + w(2) + b"\x13\x01" + w(50) + b"\x25\x20" + w(2)
+                         + b"\x12" + w(70, 1), ".tzx")
+        self.assertEqual(runs[1:6], [("L", 50), ("H", 50), ("L", 3500), ("-", 3500), ("L", 70)])
+        # a pause after a pause is only longer silence
+        runs = self.runs(head + b"\x13\x01" + w(50) + b"\x20" + w(2) + b"\x20" + w(3), ".tzx")
+        self.assertEqual(runs[1:], [("L", 50), ("H", 3500), ("-", 3500 * (1 + 3 + 500))])
+        # 11h: turbo block, pilot 2x 10 T, sync 20 + 30, 0 = 2x 40, 1 = 2x 60, 3 bits 101 of A0h
+        runs = self.runs(head + b"\x11" + w(10, 20, 30, 40, 60, 2) + b"\x03" + w(0) + b"\x01\0\0\xA0",
+                         ".tzx")
+        self.assertEqual([n for _, n in runs[1:11]], [10, 10, 20, 30, 60, 60, 40, 40, 60, 60])
+        # 15h: samples of 5 T, 4 bits 1101 of D0h
+        runs = self.runs(head + b"\x15" + w(5, 0) + b"\x04\x01\0\0\xD0", ".tzx")
+        self.assertEqual(runs[1:4], [("H", 10), ("L", 5), ("H", 5)])
+        with self.assertRaisesRegex(self.tool.AsmError, "block 17h"):
+            self.runs(head + b"\x17" + bytes(20), ".tzx")
+        with self.assertRaisesRegex(self.tool.AsmError, "ends in the middle"):
+            self.runs(head + b"\x13\x05" + w(200), ".tzx")
+
+    def test_tzx_generalized_data(self):
+        w = lambda *v: b"".join(x.to_bytes(2, "little") for x in v)       # noqa: E731
+        # pilot: symbol 0 = 100 T, symbol 1 = 20 + 30 T without an edge before it; 0 0 0 1
+        # data: symbol 0 = 2x 40 T, symbol 1 = 60 T (0 = no pulse), 4 bits 1010 of A0h
+        body = (w(0) + w(2, 0) + b"\x02\x02" + w(4, 0) + b"\x02\x02"
+                + b"\0" + w(100, 0) + b"\1" + w(20, 30) + b"\0" + w(3) + b"\1" + w(1)
+                + b"\0" + w(40, 40) + b"\0" + w(60, 0) + b"\xA0")
+        runs = self.runs(b"ZXTape!\x1A\x01\x14\x19" + len(body).to_bytes(4, "little") + body, ".tzx")
+        self.assertEqual([n for _, n in runs[1:11]], [100, 100, 120, 30, 60, 40, 40, 60, 40, 40])
+
+    def test_tzx_csw(self):
+        # 350000 samples/s: 10 T each; 5, 300 (0 and 4 bytes) and 7 samples
+        rle = b"\x05\x00\x2C\x01\x00\x00\x07"
+        for kind, data in ((1, rle), (2, zlib.compress(rle))):
+            body = b"\0\0" + (350000).to_bytes(3, "little") + bytes([kind, 3, 0, 0, 0]) + data
+            runs = self.runs(b"ZXTape!\x1A\x01\x14\x18" + len(body).to_bytes(4, "little") + body, ".tzx")
+            self.assertEqual(runs[1:4], [("L", 50), ("H", 3000), ("L", 70)])
+
+    def test_tzx_jumps(self):
+        w = lambda *v: b"".join(x.to_bytes(2, "little") for x in v)       # noqa: E731
+        head = b"ZXTape!\x1A\x01\x14"
+        pulse = lambda n: b"\x13\x01" + w(n)       # noqa: E731
+        runs = self.runs(head + pulse(50) + b"\x23" + w(2) + pulse(60) + pulse(70), ".tzx")
+        self.assertEqual(runs[1:3], [("L", 50), ("H", 70)])
+        # 0: call 2 and 4, 1: jump to the end, 2: 50 T, 3: return, 4: 60 T, 5: return
+        runs = self.runs(head + b"\x26" + w(2, 2, 4) + b"\x23" + w(5) + pulse(50) + b"\x27"
+                         + pulse(60) + b"\x27", ".tzx")
+        self.assertEqual(runs[1:4], [("L", 50), ("H", 60), ("L", 3500)])
+        # 0: call 1, 1: 50 T, 2: return (to 1); the second time it is not in a call: no effect
+        runs = self.runs(head + b"\x26" + w(1, 1) + pulse(50) + b"\x27", ".tzx")
+        self.assertEqual(runs[1:4], [("L", 50), ("H", 50), ("L", 3500)])
+        for offset in (0, 0xFFFF, 9):               # itself, before the first block, after the last
+            with self.assertRaisesRegex(self.tool.AsmError, "jump"):
+                self.runs(head + b"\x23" + w(offset), ".tzx")
+
+    def edges(self, path):
+        """The times (T-states) when the level changes between high and not high."""
+        time, out, high = 0, [], False
+        for level, length in self.runs(path.read_bytes(), path.suffix):
+            if (level == "H") != high:
+                high = not high
+                out.append(time)
+            time += length
+        return out
+
+    def test_pulses(self):
+        """--pulses: a turbo block, twice, from the sound at 44100 Hz (79.4 T per sample)."""
+        w = lambda *v: b"".join(x.to_bytes(2, "little") for x in v)       # noqa: E731
+        for pilots in (100, 101):                   # the pause starts low, then high
+            block = (b"\x11" + w(1500, 500, 700, 600, 1200, pilots) + b"\x08" + w(300)
+                     + b"\x03\0\0\x5A\x00\xFF")
+            with self.subTest(pilots), tempfile.TemporaryDirectory() as d:
+                tape, wav = Path(d) / "x.tzx", Path(d) / "x.wav"
+                tape.write_bytes(b"ZXTape!\x1A\x01\x14" + block * 2)
+                self.assertEqual(self.main(tape, wav)[0], 0)
+                expected = self.edges(tape)
+                lengths = [b - a for a, b in zip(expected, expected[1:])]
+                for ext in (".pzx", ".tzx"):
+                    out = Path(d) / ("out" + ext)
+                    self.assertEqual(self.main(wav, out, "--pulses")[0], 0)
+                    got = self.edges(out)
+                    # the pulse of 1 ms at the end; when it is low, playing adds 1 ms high after it
+                    self.assertEqual(out.read_bytes()[-2:], w(3500))
+                    self.assertEqual(len(got), len(expected) + (2 if pilots == 100 else 0))
+                    got = got[:len(expected)]
+                    for a, b, length in zip(got, got[1:], lengths):
+                        if length < 3000:           # not the pause and its first 1 ms
+                            self.assertLess(abs(b - a - length), 80)
+                    # the second block is not moved in time
+                    self.assertLess(abs(got[-3] - got[0] - (expected[-3] - expected[0])), 160)
+
+    def test_pulses_long_and_silent(self):
+        # noise that is much quieter than the signal is silence; 100 ms high stays high
+        rnd = random.Random(2)
+        quiet = lambda n: bytes(128 + rnd.randrange(-6, 7) for _ in range(n))       # noqa: E731
+        sound = quiet(20000) + (b"\xE0" * 20 + b"\x20" * 20) * 100 + b"\xE0" * 4410 + b"\x20" * 20 + quiet(20000)
+        with tempfile.TemporaryDirectory() as d:
+            wav, out = Path(d) / "x.wav", Path(d) / "x.pzx"
+            with wave.open(str(wav), "wb") as f:
+                f.setnchannels(1)
+                f.setsampwidth(1)
+                f.setframerate(44100)
+                f.writeframes(sound)
+            self.assertEqual(self.main(wav, out, "--pulses")[0], 0)
+            # low, 200 pulses (200 edges), high for 100 ms (1), low (1); then 1 ms high (2 edges),
+            # which playing adds after the last pulse
+            self.assertIn(b"PAUS" + (4).to_bytes(4, "little") + (0x80000000 + 350000).to_bytes(4, "little"),
+                          out.read_bytes())
+            self.assertEqual(len(self.edges(out)), 204)
+
+    def convert(self, data, ext, *options, out=".tap"):
+        """tape -> .wav -> tape: (exit code, stderr, the bytes of the new tape or None)."""
+        with tempfile.TemporaryDirectory() as d:
+            tape, wav, new = Path(d) / ("x" + ext), Path(d) / "x.wav", Path(d) / ("new" + out)
+            tape.write_bytes(data)
+            self.assertEqual(self.main(tape, wav), (0, ""))
+            rc, err = self.main(wav, new, *options)
+            return rc, err, new.read_bytes() if new.exists() else None
+
+    def test_pzx_and_back(self):
+        # a .pzx block ends with a short tail pulse before the pause
+        data = (self.RESULTS / "hello_spectrum.pzx").read_bytes()
+        self.assertEqual(self.convert(data, ".pzx"),
+                         (0, "", (self.RESULTS / "hello_spectrum.tap").read_bytes()))
+
+    def test_block_without_a_pause_before_the_next_one(self):
+        w = lambda *v: b"".join(x.to_bytes(2, "little") for x in v)       # noqa: E731
+        first, second, third = b"\xFF\x01\xFE", b"\xFF\x5A\xA5", b"\xFF\x07\xF8"
+        # the second block has other sync pulses and only 497 pilot pulses (as in the game Booty)
+        data = (b"ZXTape!\x1A\x01\x14" + b"\x10" + w(0, 3) + first
+                + b"\x11" + w(2165, 875, 525, 856, 1712, 497) + b"\x08" + w(800) + b"\x03\0\0" + second
+                + b"\x10" + w(1000, 3) + third)
+        self.assertEqual(self.convert(data, ".tzx"),
+                         (0, "", b"".join(w(3) + b for b in (first, second, third))))
+
+    def test_turbo_block_is_not_zeros(self):
+        # the pilot tone of the ROM, but bits 564 / 1129 T: both are shorter than a 1 of the ROM,
+        # so they would be zeros, and their checksum would be right
+        w = lambda *v: b"".join(x.to_bytes(2, "little") for x in v)       # noqa: E731
+        rom = b"\x10" + w(1000, 3) + b"\xFF\x01\xFE"
+        for zero, one in ((564, 1129), (752, 1172), (426, 839)):
+            turbo = (b"\x11" + w(2168, 667, 735, zero, one, 3223) + b"\x08" + w(1000)
+                     + b"\x20\0\0" + b"\x5A\x00\xFF\x33" * 8)
+            with self.subTest(zero):
+                rc, err, tap = self.convert(b"ZXTape!\x1A\x01\x14" + rom + turbo, ".tzx")
+                self.assertEqual((rc, tap), (0, w(3) + b"\xFF\x01\xFE"))
+                self.assertIn("--pulses", err)
+
+    def test_damaged_files(self):
+        w = lambda *v: b"".join(x.to_bytes(2, "little") for x in v)       # noqa: E731
+        head = b"ZXTape!\x1A\x01\x14"
+        # 9 bits in the last byte: taken as 8
+        runs = self.runs(head + b"\x14" + w(40, 60) + b"\x09" + w(0) + b"\x01\0\0\xA0", ".tzx")
+        self.assertEqual([n for _, n in runs[1:17]], [60, 60, 40, 40, 60, 60] + [40] * 10)
+        runs = self.runs(head + b"\x15" + w(5, 0) + b"\x00\x01\0\0\xAA", ".tzx")
+        self.assertEqual(runs[1:9], [("H", 5), ("L", 5)] * 4)
+        # 65535 times a pulse of 65535 T would be 20 minutes, 10 times that is too long
+        with self.assertRaisesRegex(self.tool.AsmError, "2 hours"):
+            self.tool.tape_to_samples(head + (b"\x12" + w(65535, 65535)) * 10, ".tzx", 11025)
+        # a recording cut in the middle of a sample
+        with tempfile.TemporaryDirectory() as d:
+            wav = Path(d) / "x.wav"
+            with wave.open(str(wav), "wb") as f:
+                f.setnchannels(2)
+                f.setsampwidth(3)
+                f.setframerate(44100)
+                f.writeframes(bytes(6 * 1000))
+            wav.write_bytes(wav.read_bytes()[:-4])
+            samples, rate = self.tool.read_wav(wav)
+            self.assertEqual((len(samples), rate), (999, 44100))
+            # 0 samples per second in the header (bytes 24-27)
+            wav.write_bytes(wav.read_bytes()[:24] + bytes(4) + wav.read_bytes()[28:])
+            for args in ((Path(d) / "x.tap",), (Path(d) / "x.pzx", "--pulses")):
+                rc, err = self.main(wav, *args)
+                self.assertEqual((rc, "not a .wav file" in err), (1, True))
+
+    def test_tap_with_a_wrong_checksum_is_played(self):
+        # as a .tzx: the block goes to the .wav as it is, with a warning; --force gives it back
+        tap = h("0400 FF 01 02 FC  0400 FF 01 02 00")         # FFh ^ 01h ^ 02h = FCh; the second is wrong
+        with tempfile.TemporaryDirectory() as d:
+            files = [Path(d) / n for n in ("a.tap", "a.wav", "b.tap")]
+            files[0].write_bytes(tap)
+            rc, err = self.main(files[0], files[1])
+            self.assertEqual((rc, err.strip()), (0, "warning: the block at offset 6 has a wrong checksum"))
+            self.main(files[1], files[2], "--force")
+            self.assertEqual(files[2].read_bytes(), tap)
+            files[0].write_bytes(tap[:-1])                      # a cut file is still an error
+            rc, err = self.main(files[0], files[1])
+            self.assertEqual((rc, "bad block length at offset 6" in err), (1, True))
+
+    def test_pulses_with_a_pause_over_10_minutes(self):
+        # a PAUS block has 31 bits for the length (613 s): a longer pause is in more blocks
+        for level, before in ((0, [1000, 1000]), (1, [1000])):
+            for seconds in (620, 1300):             # 1300 s do not fit into 32 bits either
+                with self.subTest(level=level, seconds=seconds):
+                    data = self.tool.pulses_to_pzx(before + [seconds * 3500000, 1000, 3500])
+                    pauses = [int.from_bytes(data[m.end() + 4:m.end() + 8], "little") for m in re.finditer(b"PAUS", data)]
+                    self.assertEqual({p >> 31 for p in pauses}, {level})
+                    self.assertEqual(sum(p & 0x7FFFFFFF for p in pauses), seconds * 3500000)
+
+    def test_block_longer_than_a_tape_file_allows(self):
+        # 65537 bytes: the length in a .tap has 16 bits
+        w = lambda *v: b"".join(x.to_bytes(2, "little") for x in v)       # noqa: E731
+        pulses = [100] + [28] * 4000 + [8, 9] + [11] * (65537 * 16) + [4000]
+        blocks, left = self.tool.find_blocks(pulses, 44100)
+        self.assertEqual(blocks, [])
+        self.assertGreater(left, 65537 * 16)
+        self.assertEqual(self.tool.find_blocks(pulses[:4003] + [11] * 32 + [4000], 44100)[0], [w(0)])
+
+    def test_options_for_the_other_direction(self):
+        tape = self.RESULTS / "hello_spectrum.tap"
+        with tempfile.TemporaryDirectory() as d:
+            wav = Path(d) / "x.wav"
+            for option in ("--pulses", "--force"):
+                rc, err = self.main(tape, wav, option)
+                self.assertEqual((rc, option in err, wav.exists()), (1, True, False))
+            self.main(tape, wav)
+            rc, err = self.main(wav, Path(d) / "x.tap", "--rate", "44100")
+            self.assertEqual((rc, "--rate" in err), (1, True))
+
+    def test_turbo_block_is_not_left_out_silently(self):
+        w = lambda *v: b"".join(x.to_bytes(2, "little") for x in v)       # noqa: E731
+        rom = b"\x10" + w(500, 3) + b"\xFF\x01\xFE"
+        turbo = b"\x11" + w(1500, 500, 700, 600, 1200, 2000) + b"\x08" + w(300) + b"\x03\0\0\x5A\x00\xFF"
+        with tempfile.TemporaryDirectory() as d:
+            tape, wav, out = (Path(d) / n for n in ("x.tzx", "x.wav", "x.tap"))
+            for blocks, warned in ((rom + rom, False), (rom + turbo, True)):
+                tape.write_bytes(b"ZXTape!\x1A\x01\x14" + blocks)
+                self.main(tape, wav)
+                rc, err = self.main(wav, out)
+                self.assertEqual((rc, "--pulses" in err), (0, warned))
+            rc, err = self.main(wav, out, "--pulses")
+            self.assertEqual(rc, 1)
+            self.assertIn(".pzx or .tzx", err)
+
+    def test_pzx_blocks(self):
+        w = lambda *v: b"".join(x.to_bytes(2, "little") for x in v)       # noqa: E731
+        chunk = lambda tag, data: tag + len(data).to_bytes(4, "little") + data        # noqa: E731
+        # PULS: 3x 100 T, 1x 70000 T (11170h, 31 bits); DATA high: 2 bits 10, 0 = 40 + 50, 1 = 60, tail 5
+        runs = self.runs(chunk(b"PZXT", b"\1\0") + chunk(b"PULS", w(0x8003, 100, 0x8001, 0x8001, 0x1170))
+                         + chunk(b"DATA", w(2, 0x8000, 5) + b"\2\1" + w(40, 50, 60) + b"\x80"), ".pzx")
+        self.assertEqual(runs[1:9], [("L", 100), ("H", 100), ("L", 100), ("H", 70000 + 60), ("L", 40),
+                                     ("H", 50), ("L", 5), ("H", 3500)])
+
+    def test_there_and_back(self):
+        tape = self.RESULTS / "hello_spectrum.tap"
+        with tempfile.TemporaryDirectory() as d:
+            for rate in ("22050", "44100"):
+                wav = Path(d) / "x.wav"
+                self.assertEqual(self.main(tape, wav, "--rate", rate)[0], 0)
+                for ext in (".tap", ".tzx", ".pzx"):        # the ready files, byte for byte
+                    out = Path(d) / ("x" + ext)
+                    self.assertEqual(self.main(wav, out)[0], 0)
+                    self.assertEqual(out.read_bytes(), tape.with_suffix(ext).read_bytes())
+
+    def test_bad_recording(self):
+        """A quiet stereo recording, 8 % slower, with noise, hum and uneven pulses."""
+        tap = (self.RESULTS / "hello_spectrum.tap").read_bytes()
+        rnd = random.Random(1)
+        clean = self.tool.tape_to_samples(tap, ".tap", 47628)       # 44100 * 1.08
+        level, frames = 0.0, bytearray()
+        for i, s in enumerate(clean):
+            level += ((s - 128) * 30 + 500 - level) * 0.5           # rounded edges, moved up
+            v = int(level + 600 * math.sin(i / 140) + rnd.gauss(0, 100))        # hum of 50 Hz
+            frames += (0).to_bytes(2, "little") + v.to_bytes(2, "little", signed=True)
+        with tempfile.TemporaryDirectory() as d:
+            wav, out = Path(d) / "x.wav", Path(d) / "x.tap"
+            with wave.open(str(wav), "wb") as f:
+                f.setnchannels(2)
+                f.setsampwidth(2)
+                f.setframerate(44100)
+                f.writeframes(frames)
+            self.assertEqual(self.main(wav, out)[0], 0)
+            self.assertEqual(out.read_bytes(), tap)
+
+    def test_wrong_checksum(self):
+        # the block FFh 01h with the checksum 00h instead of FEh, made as a .tzx
+        block = b"ZXTape!\x1A\x01\x14\x10\xE8\x03\x03\x00\xFF\x01\x00"
+        with tempfile.TemporaryDirectory() as d:
+            tzx, wav, out = (Path(d) / n for n in ("x.tzx", "x.wav", "x.tap"))
+            tzx.write_bytes(block)
+            self.assertEqual(self.main(tzx, wav)[0], 0)
+            self.assertEqual(self.main(wav, out)[0], 1)
+            self.assertFalse(out.exists())
+            self.assertEqual(self.main(wav, out, "--force")[0], 1)
+            self.assertEqual(out.read_bytes(), b"\x03\x00\xFF\x01\x00")
+
+    def test_wrong_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            text = Path(d) / "x.wav"
+            text.write_bytes(b"no sound")
+            for args in ((text, Path(d) / "x.tap"), (Path(d) / "none.tap",),
+                         (text, Path(d) / "x.bin"), (text,)):
+                with self.subTest(args):
+                    rc, err = self.main(*args)
+                    self.assertEqual(rc, 1)
+                    self.assertIn("ERROR:", err)
 
 
 class CommandLine(unittest.TestCase):

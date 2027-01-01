@@ -19,6 +19,8 @@ Back to the [README](../README.md).
 | [Directives](directives.md) | Pasmo directives, fork directives, pypasmo directives, PHASE, STRUCT, BANK, macros |
 | [Debugging with DeZog](debugging.md) | <nobr>`--dbgsym-sld`</nobr>, <nobr>`--dbgsym-list`</nobr>, `WPMEM` / `LOGPOINT` / `ASSERTION` |
 | [Output formats](output-formats.md) | all output options in one table with their status, <nobr>`--bin`</nobr>, <nobr>`--hex`</nobr>, ... |
+| [Listing a tape](machines/zx-spectrum.md#listing-the-blocks-of-a-tap-file) | `tools/taplist.py`: the blocks of a `.tap` file |
+| [Tapes as sound](tape2wav.md) | `tools/tape2wav.py`: a tape file to `.wav` for a real machine, and a recorded cassette back to a tape file |
 | [Differences from Pasmo 0.5.5](pasmo-differences.md) | the complete list of deliberate differences |
 | [Using it from Python](python-api.md) | the Python API |
 | [Development](development.md) | tests, comparison with the real Pasmo, how the passes work, license |
@@ -63,7 +65,7 @@ them either. (pypasmo has its own `PHASE` / `.PHASE`, taken from MACRO-80, see
 [Directives](directives.md#phase--dephase).)
 
 pypasmo has its own version numbers; every version is **based on Pasmo 0.5.5**
-(`python -m pypasmo --version` prints for example `pypasmo 0.7.0b1 (based on Pasmo 0.5.5)`).
+(`python -m pypasmo --version` prints for example `pypasmo 0.7.0b2 (based on Pasmo 0.5.5)`).
 
 ## What pypasmo adds
 
@@ -80,7 +82,8 @@ All of it is marked *(pypasmo extension)* in this documentation.
 - Local labels `.name` (like sjasmplus: `.loop` belongs to the previous label, so each
   routine can have its own), see
   [Source format](source-format.md#local-labels-name-pypasmo-extension-like-sjasmplus).
-- Up to 10 errors at once, a listing file with T-states, debug symbols for DeZog
+- Up to 10 errors at once, a warning about unused labels (`--warn-unused`), a listing file
+  with T-states, debug symbols for DeZog
   ([Command line](command-line.md), [Debugging](debugging.md)).
 
 ## Requirements
@@ -132,6 +135,8 @@ Raw binary and a listing with T-states:
 python -m pypasmo --lst prog.lst prog.asm prog.bin
 ```
 
+A ready VS Code project for debugging with DeZog is in
+[doc/examples/dezog/](examples/dezog/README.md).
 Ready examples for each machine are in `tests/output_formats/<machine>/`, the files made
 from them in `tests/output_formats/<machine>_results/`; the header of each source gives
 the command that makes its file. How to try each file in an emulator is on the machine

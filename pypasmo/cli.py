@@ -95,6 +95,8 @@ Options:
     -B, --bracket    bracket only mode: only [ ] means indirection, ( ) only groups
     --alocal         autolocal mode: labels starting with _ are local
     -8, --w8080      warn about instructions that the 8080 does not have
+    --warn-unused    warn about labels and constants that are never used, except PUBLIC
+                     ones (pypasmo extension)
     --werror         treat warnings as errors
     --pasmo-syntax-055  only the source syntax of Pasmo 0.5.5, to assemble old sources
                      whose labels collide with newer directives: no PHASE, DEPHASE,
@@ -133,7 +135,7 @@ from pathlib import Path
 
 from . import PASMO_VERSION, __version__
 from .assembler import Assembler
-from .common import OPTION_NAMES, TRUE, AsmError, cpm_name, image, option, readable
+from .common import BLANKS, OPTION_NAMES, TRUE, AsmError, cpm_name, image, option, readable
 from .lexer import comment_of, lex
 from .out_other import (ace_tap, amsdos, cdt_basic, cdt_code, coleco_rom, cpc_basic_loader, dsk_cpc, dsk_msx, dsk_pcw,
                         intel_hex, kcc, msx, msx_cas,
@@ -178,9 +180,6 @@ def output_bytes(asm, fmt, name):
     if len(data) > 0xFFFF and fmt not in ("bin", "hex"):
         # the headers have a 16 bit length (Pasmo writes a broken file with length 0)
         raise AsmError(f"the code fills the whole 64 KB, too big for {option(fmt)}")
-    if asm.tape_blocks and fmt in TAPE_128 + TAPE_128_LOADER:
-        raise AsmError(f"TAPE_BLOCK is not supported with {option(fmt)} (use --tap-48k, "
-                       "--tap-wloader-48k, --tzx-48k, --tzx-wloader-48k, --pzx-48k or --pzx-wloader-48k)")
     if fmt in TAPE_128 + TAPE_128_LOADER:
         return tape(fmt, tap128(asm, name, fmt in TAPE_128_LOADER, fmt))
     if asm.tape_blocks and fmt in TAPE_CODE + TAPE_LOADER:
@@ -262,7 +261,7 @@ def listing_text(asm):
         rows = [cells[k:k + 6] for k in range(0, len(cells), 6)] or [[]]
         mark = "+" * depth               # + marks lines from macros, REPT and IRP
         # T-states of an instruction as a comment at the end of the line: ;17T
-        out.append(f"{a}  {' '.join(rows[0]):<18}{mark:<2}{text.rstrip()}" + (f"  ;{t}T" if t else ""))
+        out.append(f"{a}  {' '.join(rows[0]):<18}{mark:<2}{text.rstrip(BLANKS)}" + (f"  ;{t}T" if t else ""))
         for k, row in enumerate(rows[1:], 1):
             out.append(f"{(addr + 6 * k) & 0xFFFF:04X}  {' '.join(row)}")
         if i in asm.routine_totals:          # a simple routine (pypasmo extension)
@@ -294,7 +293,8 @@ def list_dbgsym_text(asm):
     its "revEng" format: 'ADDR BYTES  label: ; source line' for the code, 'name: EQU value'
     for constants, the other lines are comments. Labels and EQU; DEFL, -E symbols and
     LOCAL / autolocal symbols (internal names 00000000 ...) are left out. The addresses
-    are $ (with PHASE: where the code runs). Only 48K: no bank numbers yet."""
+    are $ (with PHASE: where the code runs). Only 48K: no bank numbers yet. The source lines
+    are latin-1 text, the bytes of the source, as in listing_text."""
     if asm.banks:
         raise AsmError("--dbgsym-list: BANK is not supported (no bank numbers in the file yet)")
 
@@ -307,9 +307,9 @@ def list_dbgsym_text(asm):
     out = ["; DeZog list file (revEng format) made by pypasmo"]
     out += [f"{k}: EQU {v}" for k, v in sorted(asm.symbols.items()) if wanted(k, "equ")]
     for addr, data, t, text, depth in asm.listing:
-        src = readable(text.strip()).replace("/*", "/ *")      # /* starts a comment in DeZog
+        src = text.strip(BLANKS).replace("/*", "/ *")          # /* starts a comment in DeZog
         if addr is None or not any(isinstance(x, int) for x in data):
-            out.append(f"; {src}".rstrip())
+            out.append(f"; {src}".rstrip(BLANKS))
             continue
         names = labels.pop(addr, [])
         out += [f"{addr:04X} {name}:" for name in names[:-1]]
@@ -371,7 +371,7 @@ def sld_text(asm):
         comment = comment_of(text)                                 # DeZog: the text after ';'
         if SLD_KEYWORDS.search(comment):
             pc = addr if addr is not None else pc                  # $ after the line's bytes
-            out.append(f"{f}|{line}||0|{page(pc, bank)}|{pc}|K|{readable(comment.replace('|', ' ')).rstrip()}")
+            out.append(f"{f}|{line}||0|{page(pc, bank)}|{pc}|K|{comment.replace('|', ' ').rstrip(BLANKS)}")
         if addr is not None and t:                                 # instructions
             out.append(f"{f}|{line}||0|{page(addr, bank)}|{addr}|T|")
     return "\n".join(out) + "\n"
@@ -381,7 +381,7 @@ def main(argv):
     opts = {"nocase": False, "fmt": "bin", "inc": [], "equ": {}, "lst": None, "d": False,
             "name": None, "bracket": False, "alocal": False, "w8080": False, "werror": False,
             "public": False, "err": False, "memmap": False, "pasmo_syntax": False,
-            "dbgsym_list": None, "dbgsym_sld": None}
+            "warn_unused": False, "dbgsym_list": None, "dbgsym_sld": None}
     try:
         files = parse_args(argv, opts)
     except StopIteration:
@@ -404,7 +404,7 @@ def main(argv):
         print(f"warning: extra arguments ignored: {' '.join(files[4:])}", file=sys.stderr)
     asm = Assembler(opts["nocase"], opts["inc"], opts["equ"], bracket=opts["bracket"],
                     alocal=opts["alocal"], w8080=opts["w8080"], werror=opts["werror"],
-                    pasmo_syntax=opts["pasmo_syntax"])
+                    pasmo_syntax=opts["pasmo_syntax"], warn_unused=opts["warn_unused"])
     try:
         mem = asm.assemble(files[0])
     except (AsmError, OSError) as e:
@@ -452,6 +452,8 @@ def parse_args(argv, opts):
             opts["alocal"] = True
         elif a in ("-8", "--w8080"):
             opts["w8080"] = True
+        elif a == "--warn-unused":
+            opts["warn_unused"] = True
         elif a == "--werror":
             opts["werror"] = True
         elif a == "--pasmo-syntax-055":
@@ -528,4 +530,6 @@ def write_outputs(asm, mem, files, opts):
 
 def cli():
     """Entry point of the 'pypasmo' command installed by pip (see pyproject.toml)."""
+    if hasattr(sys.stdout, "reconfigure"):       # a character that the console can not show: '?'
+        sys.stdout.reconfigure(errors="replace")
     sys.exit(main(sys.argv[1:]))

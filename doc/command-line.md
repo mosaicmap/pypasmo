@@ -52,6 +52,7 @@ names in brackets work the same, so old build scripts need no change.
 | `-B` / <nobr>`--bracket`</nobr> | bracket only mode: only `[ ]` is an indirection, `( )` only groups expressions |
 | <nobr>`--alocal`</nobr> | autolocal mode: labels starting with `_` are local, see [Source format](source-format.md#autolocal-mode---alocal) |
 | `-8` / <nobr>`--w8080`</nobr> | warn about each instruction that the Intel 8080 does not have |
+| <nobr>`--warn-unused`</nobr> | warn about labels and constants that are never used, see [Unused labels](#unused-labels) *(pypasmo extension)* |
 | <nobr>`--werror`</nobr> | treat warnings as errors (exit code 1) |
 | <nobr>`--pasmo-syntax-055`</nobr> | only the source syntax of Pasmo 0.5.5, for old sources whose labels collide with newer directives: the pypasmo directives `PHASE`, `DEPHASE`, `ALIGN`, `ASSERT`, `DZ`, `DC`, `TAPE_BLOCK`, `TAPE_BLOCK_SCREEN`, `TAP_INCLUDE`, `DISPLAY`, `D_ZX81`, `D_ZX81I`, `DC_ZX81`, `ELSEIF`, `IFB`, `IFNB`, `BANK_OF`, default values of macro parameters, the `INCBIN` offset, the `.name` local labels and the fork directives `DG`, `DUP`, `EDUP`, `STRUCT`, `ENDS`, `BANK` are off, their names are normal identifiers *(pypasmo extension)* |
 | <nobr>`--public`</nobr> | the symbol file contains only `PUBLIC` symbols |
@@ -122,14 +123,60 @@ include:
   indirection exists (`LD B,(5)`), like in Pasmo, see
   [Instructions](source-format.md#instructions);
 - "not a 8080 instruction" with `--w8080`;
-- `OUT (C),0` and `IN F,(C)` / `IN (C)`, which Pasmo does not know;
+- `OUT (C),0`, `IN F,(C)` / `IN (C)` and `RLC (IX+d),r`, `RES n,(IX+d),r` ..., which Pasmo
+  does not know;
+- "-X-1 is -(X-1) as in Pasmo": unary minus before `+`, `-` or a comparison takes all of it,
+  also `~X+1` and `NOT X+1`, see
+  [Expressions](source-format.md#expressions) (Pasmo does not warn);
 - a byte value outside -256..255 (Pasmo silently takes the low byte, so with `--werror`
   such a source fails in pypasmo, although Pasmo accepts it);
 - `.WARNING text` in the source;
 - tape loaders that can not work (a too low `CLEAR`, code in the ROM), see
   [ZX Spectrum](machines/zx-spectrum.md#warnings-of-the-tape-loaders);
 - a `TAPE_BLOCK_SCREEN` without the whole picture;
-- the ZX81 `.p` file with less than 256 bytes free under 8000h, see [ZX81](machines/zx81.md).
+- the ZX81 `.p` file with less than 256 bytes free under 8000h, see [ZX81](machines/zx81.md);
+- labels and constants that are never used, only with `--warn-unused`.
+
+### Unused labels
+
+`--warn-unused` *(pypasmo extension)* finds what is left in the source from older versions:
+routines that nothing calls, forgotten variables, constants with no use.
+
+```
+python -m pypasmo --warn-unused game.asm game.bin
+```
+
+For example this source
+
+```
+        org 8000h
+start:  ld a,COLOUR
+        out (254),a
+        ret
+old:    xor a           ; nothing calls it any more
+        ret
+COLOUR  equ 2
+SPEED   equ 5
+        end start
+```
+
+gives:
+
+```
+game.asm:5: warning: label old is never used
+game.asm:8: warning: symbol SPEED is never used
+```
+
+- A use is any place where the name is read: an instruction, `DB`, an expression, `END start`,
+  `IFDEF`, `DEFINED`. A place in a part that is not assembled (`IF 0`, a macro that is not
+  called) does not count.
+- It only looks at the names: a routine that calls only itself is used, and a label that the
+  program only runs through (`main:` without `END main`) is not.
+- A label that is called from outside, for example by `USR` in Basic: write `PUBLIC name` in
+  the source, `PUBLIC` names are not reported.
+- Also not reported: symbols of `-E`, the names and fields of `STRUCT`, the counter of `REPT`.
+- A label in a macro is reported once, when no expansion of the macro uses it.
+- With `--werror` an unused label is an error.
 
 ## Listing
 

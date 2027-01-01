@@ -9,6 +9,7 @@ tests/run_tests.py text eol=lf
 tools/**/*.py text eol=lf
 # The example sources of the output formats are LF
 tests/output_formats/**/*.asm text eol=lf
+doc/examples/**/*.asm text eol=lf
 # Pasmo test files and expected results are compared byte for byte
 *.check binary
 *.bin binary

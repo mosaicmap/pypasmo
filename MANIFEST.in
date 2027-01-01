@@ -4,4 +4,7 @@
 include run_pypasmo.py
 graft doc
 graft tests
+# made by the tasks of doc/examples/dezog and by DeZog
+recursive-exclude doc/examples *.sna *.sld
+prune doc/examples/dezog/.tmp
 global-exclude __pycache__ *.py[cod]

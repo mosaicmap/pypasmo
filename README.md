@@ -86,6 +86,8 @@ All formats: [doc/output-formats.md](doc/output-formats.md).
 - [Directives](doc/directives.md) - Pasmo, fork and pypasmo directives, macros
 - [Debugging with DeZog](doc/debugging.md) (in short: [ZX Spectrum](doc/machines/zx-spectrum.md#debugging-in-vs-code-with-dezog))
 - [Output formats](doc/output-formats.md) and the [machine pages](doc/index.md#machines)
+- [Listing a tape](doc/machines/zx-spectrum.md#listing-the-blocks-of-a-tap-file) - the blocks of a `.tap` file
+- [Tapes as sound](doc/tape2wav.md) - tape files to `.wav` for a real machine and back
 - [Differences from Pasmo 0.5.5](doc/pasmo-differences.md)
 - [Using it from Python](doc/python-api.md)
 - [Development](doc/development.md) - tests, comparison with the real Pasmo

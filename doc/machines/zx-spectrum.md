@@ -13,9 +13,11 @@ source in VS Code. The 128K with its RAM banks and the +3 disk are on their own 
 - [Tapes](#tapes)
 - [Several blocks on a tape](#several-blocks-on-a-tape)
 - [Joining .tap files](#joining-tap-files)
+- [Listing the blocks of a .tap file](#listing-the-blocks-of-a-tap-file)
 - [Snapshots](#snapshots)
 - [Debugging in VS Code with DeZog](#debugging-in-vs-code-with-dezog)
 - [Trying it in an emulator](#trying-it-in-an-emulator)
+- [On a real Spectrum: the tape as sound](#on-a-real-spectrum-the-tape-as-sound)
 - [Example files](#example-files)
 - [All ZX Spectrum 48K options](#all-zx-spectrum-48k-options)
 
@@ -163,19 +165,22 @@ block.
 
 The directives can be anywhere in the source, also at the start before the labels they
 use (the values come from the last pass), or in an own file that `INCLUDE`s the program.
-The other formats (`--bin`, `--sna-48k`, ...) ignore them; the 128K tapes (`--tap-128k`,
-`--tap-wloader-128k`, `--tzx-128k` ...) with them are an error (not done yet).
+The other formats (`--bin`, `--sna-48k`, ...) ignore them. The 128K tapes (`--tap-128k`,
+`--tap-wloader-128k`, `--tzx-128k` ...) take them too, also with code in the RAM banks, see
+[Own blocks on a 128K tape](zx-spectrum-128k.md#own-blocks-on-a-128k-tape).
 
 ### TAPE_BLOCK
 
 ```
-        tape_block "name", start, length
+        tape_block "name", start, length [, bank]
 ```
 
 puts `length` bytes of the assembled code from the address `start` on the tape: a CODE
 header (type 3, the name, `start`, `length`) and a data block, loaded with
 `LOAD "" CODE`. The name has at most 10 characters (a longer one is an error); `--name`
-is not used. For example a program with its data in two blocks:
+is not used. `bank` is only for the RAM banks of the 128K, see
+[Own blocks on a 128K tape](zx-spectrum-128k.md#own-blocks-on-a-128k-tape). For example a
+program with its data in two blocks:
 
 ```
         org 8000h
@@ -327,6 +332,35 @@ cat loader.tap game.tap > full.tap
   (`ZXTape!`), so joining needs a TZX tool. Simpler: use `TAP_INCLUDE` with `--tzx-48k`
   (it puts the blocks of a `.tap` into the `.tzx`).
 
+## Listing the blocks of a .tap file
+
+The script [`tools/taplist.py`](https://github.com/mosaicmap/pypasmo/blob/master/tools/taplist.py)
+shows what is on a tape. It is only in the repository, not in the release files, but it is one
+file that works alone.
+
+```
+python tools/taplist.py tests/output_formats/zx_spectrum_results/hello_spectrum.tap
+```
+
+It prints a line for each block:
+
+```
+offset  block
+     0  header  Program         "loader    "  71 bytes, LINE 10, variables at 71
+    21  data    71 bytes
+    96  header  Bytes           "hello     "  138 bytes at 32768
+   117  data    138 bytes
+```
+
+- `offset` is the place of the block in the file.
+- A header shows the type, the name and the length of the data that follow; for a Basic program
+  also the line where it starts (`LINE 10`, or `no LINE`), for code its address.
+- A block with a wrong checksum has `(wrong checksum)` at the end of the line; a file that was
+  cut is reported too.
+- More files: `python tools/taplist.py a.tap b.tap`.
+
+It reads only `.tap`.
+
 ## Snapshots
 
 *(pypasmo extension)* `--sna-48k` and `--z80-48k` write a snapshot: it opens in an
@@ -402,6 +436,23 @@ The step-by-step guide (the project folder, `launch.json`, `tasks.json`, the key
     Linux; Spectrum and Amstrad CPC.
 - **Expected result** (`hello_spectrum`): a text on the screen, the border flashes,
   after a key press back to Basic.
+
+## On a real Spectrum: the tape as sound
+
+The script `tools/tape2wav.py` converts a tape file to sound, which you play into the EAR
+socket after `LOAD ""`:
+
+```
+python tools/tape2wav.py hello.tap hello.wav
+```
+
+It also makes a tape file from a recorded cassette:
+
+```
+python tools/tape2wav.py cassette.wav game.tap
+```
+
+A whole example, turbo loaders and all options: [Tapes as sound](../tape2wav.md).
 
 ## Example files
 

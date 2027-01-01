@@ -197,6 +197,9 @@ class Z80Encoder:
         if mn == "JP" and prefix and any(o.toks for o in ops if o.s == "(HL)"):
             raise AsmError("JP (IX+d) does not exist, only JP (IX)")
         self.indexed = disp is not None
+        store = self.store_form(mn, ops) if disp is not None else None
+        if store is not None:
+            return [prefix, 0xCB, disp, store]
         code = self.base(mn, ops)
         if prefix is None:
             return code
@@ -209,6 +212,19 @@ class Z80Encoder:
         if disp is not None:
             return [prefix, code[0], disp] + code[1:]
         return [prefix] + code
+
+    def store_form(self, mn, ops):
+        """RLC (IX+d),r / RES n,(IX+d),r / SET n,(IX+d),r (undocumented, pypasmo extension):
+        the result goes to the memory and also to r. The opcode after DD CB d is the one of
+        RLC r / RES n,r. None = another instruction."""
+        k = 1 if mn in ("RES", "SET") else 0
+        if not (mn in ROT or k) or len(ops) != k + 2 or ops[k].s != "(HL)":
+            return None
+        if ops[k + 1].s not in R8 or ops[k + 1].s == "(HL)":
+            return None
+        code = self.base(mn, ops[:k] + ops[k + 1:])[1]
+        self.warn(f"{mn} {'n,' if k else ''}(IX+d),r is not supported by Pasmo")
+        return code
 
     def base(self, mn, ops):
         """Encode an instruction without IX/IY."""
@@ -338,7 +354,7 @@ class Z80Encoder:
                 return [0xED, 0x40 + R8[s[0]] * 8]
             if n == 2 and s[0] == "A" and s[1] == "(nn)":
                 return [0xDB, self.byte(ops[1].toks)]
-            if (n == 2 and ops[0].toks and ops[0].toks[0].up() == "F" and s[1] == "(C)") or (n == 1 and s[0] == "(C)"):
+            if (n == 2 and [t.up() for t in ops[0].toks] == ["F"] and s[1] == "(C)") or (n == 1 and s[0] == "(C)"):
                 self.warn("IN F,(C) is not supported by Pasmo")
                 return [0xED, 0x70]
             raise bad

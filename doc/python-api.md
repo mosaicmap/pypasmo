@@ -55,14 +55,14 @@ asm = pypasmo.Assembler(include_dirs=["inc"], predefined={"DEBUG": 1})
 asm.assemble("game.asm")            # -I inc -E DEBUG=1 game.asm
 with open("game.sna", "wb") as f:
     f.write(pypasmo.output_bytes(asm, "sna-48k", "game"))
-with open("game.lst", "w") as f:
+with open("game.lst", "w", encoding="latin-1") as f:    # the bytes of the source
     f.write(pypasmo.listing_text(asm))
 ```
 
 The arguments (all optional) and their options: `nocase` = `--nocase`, `include_dirs` =
 `-I`, `predefined` = `-E` (a dict name: value), `bracket` = `--bracket`, `alocal` =
-`--alocal`, `w8080` = `--w8080`, `werror` = `--werror`, `pasmo_syntax` =
-`--pasmo-syntax-055`. `assemble_text(text, **options)` takes the same ones.
+`--alocal`, `w8080` = `--w8080`, `werror` = `--werror`, `warn_unused` =
+`--warn-unused`, `pasmo_syntax` = `--pasmo-syntax-055`. `assemble_text(text, **options)` takes the same ones.
 
 ## Errors and warnings
 
@@ -156,8 +156,8 @@ if rc:
 | `pypasmo.FORMATS` | the names of all output formats |
 | `pypasmo.image(mem)` | the lowest used address and the bytes up to the highest one |
 | `pypasmo.listing_text(asm)`, `pypasmo.symbol_text(asm)`, `pypasmo.memmap_text(asm)` | the listing, the symbol file and the memory map as text |
-| `pypasmo.sld_text(asm)`, `pypasmo.list_dbgsym_text(asm)` | the DeZog debug data as text |
+| `pypasmo.sld_text(asm)`, `pypasmo.list_dbgsym_text(asm)` | the DeZog debug data as text; write it with `encoding="latin-1"`, like the listing |
 | `pypasmo.tstates(code)` | the T-states of one instruction given as bytes, as in the listing: `pypasmo.tstates(b"\x10\xfe")` = `"13/8"` (DJNZ: jumps / goes on) |
 | `pypasmo.main(argv)` | the command line, returns the exit code |
 | `pypasmo.AsmError` | the exception for assembly errors; `e.errors` is the list of errors (up to 10) |
-| `pypasmo.__version__` | the version of pypasmo, e.g. `"0.7.0b1"` |
+| `pypasmo.__version__` | the version of pypasmo, e.g. `"0.7.0b2"` |

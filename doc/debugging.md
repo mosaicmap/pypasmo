@@ -12,6 +12,9 @@ assembler writes. pypasmo writes two kinds of it *(pypasmo extension)*:
 | <nobr>`--dbgsym-sld FILE.sld`</nobr> (**recommended**) | stepping and breakpoints directly in the `.asm` source files | ZX Spectrum 48K and 128K (with `BANK`) |
 | <nobr>`--dbgsym-list FILE.list`</nobr> | a list file: stepping and breakpoints in this file, the address and bytes of each line | ZX Spectrum 48K only |
 
+**A ready project** to try at once (48K and 128K, with the VS Code files) is in the folder
+[doc/examples/dezog/](examples/dezog/README.md): open that folder in VS Code and press F5.
+
 - [Step by step: a ZX Spectrum 48K program in VS Code](#step-by-step-a-zx-spectrum-48k-program-in-vs-code)
 - [Debugging](#debugging)
 - [The 128K](#the-128k)

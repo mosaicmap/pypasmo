@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Martin Pokorný
 # SPDX-License-Identifier: GPL-3.0-only  (see pypasmo/__init__.py and LICENSE)
 """Expression evaluator with the operator precedence of Pasmo 0.5.5."""
-from .common import FALSE, TRUE, AsmError
+from .common import FALSE, TRUE, AsmError, readable
 
 
 class Expr:
@@ -100,10 +100,13 @@ class Expr:
 
     def not_(self, ign):
         # Unary operators bind looser than + - and the relational operators (Pasmo).
-        op = self.is_op("NOT", "~", "!", "+", "-")
+        op = self.is_op(*self.UNARY)
         if op:
             self.take()
+            start = self.i
             v = self.not_(ign)
+            if op in self.WARN:
+                self.check_unary(start)
             if op in ("NOT", "~"):
                 return ~v & 0xFFFF
             if op == "!":
@@ -111,8 +114,44 @@ class Expr:
             return (-v) & 0xFFFF if op == "-" else v
         return self.rel(ign)
 
+    UNARY = ("NOT", "~", "!", "+", "-")
+
+    def check_unary(self, start):
+        """Warn about -X-1 = -(X-1) and ~X+1 = ~(X+1): the operand (from the token start) of a
+        unary operator goes on with an operator of WARN, most people expect (-X)-1."""
+        op, toks = self.toks[start - 1], self.toks[start:self.i]
+        kind = self.name(op)
+        # --X+1, -~X+1 ... are the same in both ways
+        if self.name(toks[0]) in self.UNARY or start > 1 and self.name(self.toks[start - 2]) in self.WARN:
+            return
+        first, depth, warn, text, rest = None, 0, False, "", False     # first: up to the first operator
+        for t in toks:
+            name = self.name(t)
+            depth += (name == "(") - (name == ")")
+            # rest: NUL takes all the rest, and NOT X = Y+1 is a usual NOT (X = Y+1)
+            rest |= name == "NUL" or kind == "NOT" and depth == 0 and name in self.REL
+            if depth == 0 and not rest and (name in self.PLUSMIN or name in self.MULDIV or name in self.REL):
+                first = text if first is None else first
+                warn |= name in self.WARN[kind]
+            blank = text[-1:].isalnum() and t.raw[:1].isalnum()      # X mod 2
+            text += " " * blank + t.raw
+        if warn:
+            first, text = readable(first), readable(text)
+            sign = op.raw + " " * (kind == "NOT")
+            other = f"0-{text}" if kind == "-" else f"0+({sign}{first}){text[len(first):]}"
+            self.asm.warn(f"{sign}{text} is {sign}({text}) as in Pasmo; write {other}, or {sign}({text}) if you mean it")
+
+    @staticmethod
+    def name(t):
+        return t.val if t.kind == "op" else t.up()
+
     REL = {"EQ": "==", "=": "==", "==": "==", "NE": "!=", "!=": "!=",
            "LT": "<", "<": "<", "LE": "<=", "<=": "<=", "GT": ">", ">": ">", "GE": ">=", ">=": ">="}
+    PLUSMIN = ("+", "-")
+    MULDIV = ("*", "/", "MOD", "%", "SHL", "<<", "SHR", ">>")
+    # unary operator: the operators after its operand that give a warning. -X*2 is the same in
+    # both ways; NOT X = 5 and NOT 1 SHL 3 are usual and mean what they do
+    WARN = {"-": (*PLUSMIN, *REL), "~": (*PLUSMIN, *MULDIV, *REL), "NOT": PLUSMIN}
 
     def rel(self, ign):
         v = self.plusmin(ign)
@@ -129,7 +168,7 @@ class Expr:
     def plusmin(self, ign):
         v = self.muldiv(ign)
         while True:
-            op = self.is_op("+", "-")
+            op = self.is_op(*self.PLUSMIN)
             if not op:
                 return v
             self.take()
@@ -139,7 +178,7 @@ class Expr:
     def muldiv(self, ign):
         v = self.open(ign)
         while True:
-            op = self.is_op("*", "/", "MOD", "%", "SHL", "<<", "SHR", ">>")
+            op = self.is_op(*self.MULDIV)
             if not op:
                 return v
             self.take()

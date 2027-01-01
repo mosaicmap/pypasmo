@@ -66,7 +66,8 @@ def files_of(rel):
     found = [p] if p.is_file() else sorted(q for q in p.rglob("*") if q.is_file())
     if not found:
         sys.exit(f"make_release: {rel} is missing")
-    return [q for q in found if not SKIP.search(q.relative_to(ROOT).as_posix())]
+    names = [(q, q.relative_to(ROOT).as_posix()) for q in found]
+    return [q for q, name in names if not SKIP.search(name) and not md2html.GENERATED.search(name)]
 
 
 def add_file(z, name, data, mode=0o644):

@@ -13,7 +13,7 @@ class Tok:
     def __init__(self, kind, val, raw=None):
         self.kind = kind    # 'num', 'str', 'id', 'op'
         self.val = val
-        self.raw = val if raw is None else raw
+        self.raw = val if raw is None else raw       # as it is written in the source
 
     def up(self):
         """Upper case name for comparison with reserved words. An identifier written
@@ -31,6 +31,10 @@ ID_CHARS = re.compile(r"[A-Za-z0-9_?@.$]*")
 HEX = "0123456789abcdefABCDEF"
 OPS2 = ("<<", ">>", "<=", ">=", "!=", "==", "&&", "||", "##")
 OPS1 = "+-*/%&|~!<>=()[]?:,$"
+# not a place for a macro parameter: '&&' and numbers, as lex() reads them
+SKIP = re.compile(r"&&|[0-9][0-9A-Za-z$]*|\$[0-9A-Fa-f][0-9A-Fa-f$]*|#\$*[0-9A-Fa-f][0-9A-Fa-f$]*"
+                  r"|&[0-9A-FHOXa-fhox][0-9A-Za-z$]*|%[01][01$]*")
+AF_END = re.compile(r"(?i)(?<![\w?@.$])AF$")       # AF' is a register, not a string start
 C_ESC = {"n": 10, "r": 13, "t": 9, "a": 7, "\\": 92, '"': 34, "'": 39}
 
 
@@ -39,7 +43,7 @@ def parse_int(digits, base, orig):
     with a digit, like 70000; pypasmo does not)."""
     digits = digits.replace("$", "")
     try:
-        if not digits:
+        if not digits or any(int(c, 36) >= base for c in digits):    # int() alone takes also 0x0x10
             raise ValueError
         v = int(digits, base)
     except ValueError:
@@ -74,7 +78,7 @@ def lex(text):
     while i < n:
         c = text[i]
         nx = text[i + 1] if i + 1 < n else ""
-        if c in " \t\r\f":
+        if c in " \t\r\f\v":
             i += 1
         elif c == ";":
             break
@@ -131,17 +135,17 @@ def lex(text):
                 v = parse_int(u[:-1], 10, w)
             else:
                 v = parse_int(u, 10, w)
-            toks.append(Tok("num", v))
+            toks.append(Tok("num", v, w))
             i += len(w)
-        elif c in "$#" and nx and nx in HEX:
+        elif c in "$#" and nx and nx in HEX or c == "#" and re.match(r"\$+[0-9A-Fa-f]", text[i + 1:]):
             m = re.match(r"[0-9A-Fa-f$]*", text[i + 1:])
-            toks.append(Tok("num", parse_int(m.group(0), 16, c + m.group(0))))
+            toks.append(Tok("num", parse_int(m.group(0), 16, c + m.group(0)), c + m.group(0)))
             i += 1 + len(m.group(0))
         elif c == "&" and nx and (nx in HEX or nx in "HhOoXx"):
             m = re.match(r"[0-9A-Za-z$]*", text[i + 1:])
             w = m.group(0)
             # &X is binary in the Pasmo 0.5.5 code (its documentation says hexadecimal)
-            if w[0] in "Hh" and len(w) > 1 and w[1] in HEX:
+            if w[0] in "Hh" and re.match(r"\$*[0-9A-Fa-f]", w[1:]):
                 v = parse_int(w[1:], 16, "&" + w)
             elif w[0] in "Xx":
                 v = parse_int(w[1:], 2, "&" + w)
@@ -149,11 +153,11 @@ def lex(text):
                 v = parse_int(w[1:], 8, "&" + w)
             else:
                 v = parse_int(w, 16, "&" + w)
-            toks.append(Tok("num", v))
+            toks.append(Tok("num", v, "&" + w))
             i += 1 + len(w)
         elif c == "%" and nx in ("0", "1"):
             m = re.match(r"[01$]*", text[i + 1:])
-            toks.append(Tok("num", parse_int(m.group(0), 2, "%" + m.group(0))))
+            toks.append(Tok("num", parse_int(m.group(0), 2, "%" + m.group(0)), "%" + m.group(0)))
             i += 1 + len(m.group(0))
         elif ID_START.match(c) and not (c == "?" and not re.match(r"[A-Za-z0-9_?@.]", nx)):
             m = ID_CHARS.match(text, i + 1)
@@ -200,20 +204,35 @@ def split_commas(toks):
     return parts
 
 
+def string_end(text, i):
+    """The index after the string that starts at text[i] ('' and \" do not end it)."""
+    quote, j, n = text[i], i + 1, len(text)
+    while j < n and text[j] != quote:
+        j += 2 if quote == '"' and text[j] == "\\" else 1
+    return min(j + 1, n)
+
+
+def without_comment(text):
+    """The text of INCLUDE / INCBIN / TAP_INCLUDE up to ';', which may be in a quoted name."""
+    start = len(text) - len(text.lstrip())
+    end = string_end(text, start) if text[start:start + 1] in ("'", '"') else start
+    return text[:end] + text[end:].split(";")[0]
+
+
 def split_text_args(text):
     """Macro arguments as text, split at commas outside of brackets and strings."""
-    args, cur, depth, quote = [], "", 0, None
-    for ch in text:
-        if quote:
-            cur += ch
-            if ch == quote:
-                quote = None
-        elif ch in "'\"":
-            quote = ch
-            cur += ch
-        elif ch == ";":
+    args, cur, depth, i = [], "", 0, 0
+    while i < len(text):
+        ch = text[i]
+        if ch == '"' or ch == "'" and not AF_END.search(cur):
+            j = string_end(text, i)
+            cur += text[i:j]
+            i = j
+            continue
+        i += 1
+        if ch == ";":
             break
-        elif ch == "," and depth == 0:
+        if ch == "," and depth == 0:
             args.append(cur.strip())
             cur = ""
         else:
@@ -225,32 +244,38 @@ def split_text_args(text):
     return args
 
 
-def subst_idents(text, func):
-    """Replace identifiers outside strings and comments by func(name) (None = keep),
-    then join tokens around '##'."""
-    out, i, n = [], 0, len(text)
+def subst_idents(text, func, join=True):
+    """Replace identifiers outside strings, numbers and comments by func(name) (None =
+    keep) and join the tokens around '##'. join=False keeps '##': an inner block (IRP in a
+    macro) replaces its own parameter first."""
+    out, i, n, pasted = "", 0, len(text), False      # pasted: right after '##'
     while i < n:
         c = text[i]
         if c == ";":
-            out.append(text[i:])
-            break
-        if c in "'\"":
-            j = i + 1
-            while j < n and text[j] != c:
-                j += 2 if (c == '"' and text[j] == "\\") else 1
-            out.append(text[i:j + 1])
-            i = j + 1
+            return out + text[i:]
+        if text.startswith("##", i):
+            out, i, pasted = out.rstrip() if join else out + "##", i + 2, True
+            while join and i < n and text[i].isspace():
+                i += 1
             continue
-        prev = text[i - 1] if i else ""
-        # letters after $ # & % belong to a number like $FF, unless it is the ## operator
-        after_number_prefix = prev in ("$", "&", "%") or (prev == "#" and text[i - 2:i] != "##")
-        if ID_START.match(c) and not (re.match(r"[A-Za-z0-9]", prev) or after_number_prefix):
+        m = SKIP.match(text, i)                  # '&&' or a number: $FF, &HFF, 0FFh ...
+        if m:
+            out, i = out + m.group(0), m.end()
+        elif c in "'\"":
+            j = string_end(text, i)
+            out, i = out + text[i:j], j
+        elif ID_START.match(c):
             m = ID_CHARS.match(text, i + 1)
-            word = c + m.group(0)
-            rep = func(word)
-            out.append(word if rep is None else rep)
-            i = m.end()
-            continue
-        out.append(c)
-        i += 1
-    return re.sub(r"\s*##\s*", "", "".join(out))
+            word, i = c + m.group(0), m.end()
+            if word.upper() == "AF" and text[i:i + 1] == "'":
+                word, i = word + "'", i + 1
+            rep = func(word.replace("$", ""))    # '$' in a name does not count
+            if rep is None:
+                rep = word
+            elif out[-1:] in ("$", "#", "&", "%") and not pasted:
+                rep = " " + rep                  # the operator does not become a part of a number
+            out += rep
+        else:
+            out, i = out + c, i + 1
+        pasted = False
+    return out

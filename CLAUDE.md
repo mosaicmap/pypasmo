@@ -34,9 +34,13 @@ symbols for DeZog. License GPL-3.0-only.
 - `tests/` – `run_tests.py`, `test_pypasmo.py` (own tests), `test_pasmo_suite.py` (the
   original Pasmo tests), `output_formats/<machine>/` examples with their ready files in
   `output_formats/<machine>_results/`.
+- `doc/examples/dezog/` – a VS Code project for DeZog (test `DezogExample`); it is released.
 - `tools/make_release.py` – the release files in `dist/`; `tools/md2html.py` – the
-  documentation as HTML, link check; `tools/devel/` – development
-  tools (comparison with the real Pasmo, edge cases, snapshot templates); `tools/` is not
+  documentation as HTML, link check; `tools/tape2wav.py` – tape files to `.wav` and back
+  (test `Tape2Wav`); `tools/taplist.py` – lists the blocks of a `.tap` (test `TapList`, a copy
+  from the project zxs_bas2tap); `tools/devel/` – development tools (comparison with the real Pasmo,
+  edge cases, snapshot templates; `tape2wav/` = checks of `tape2wav.py` on real tapes, which
+  stay in `_tmp/`: never add games or `.wav` files to git or to the tests); `tools/` is not
   released.
 
 ## Tests
@@ -80,7 +84,8 @@ All tests must pass. pytest is not needed (unittest from the standard library).
 There is no Windows build of Pasmo 0.5.5, but it builds in WSL (`./configure && make` in
 the unpacked tar.gz). `tools/devel/pasmo_wsl.py` runs it, `tools/devel/edge_cases.py`
 generates small sources, `tools/devel/compare_with_pasmo.py` compares the outputs byte for
-byte. Details in `doc/development.md`.
+byte. `tools/devel/fuzz_pasmo.py` compares random sources (it builds Pasmo itself); run it
+before a release and after a change of the assembler core. Details in `doc/development.md`.
 
 ## Release
 

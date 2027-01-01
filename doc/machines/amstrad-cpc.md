@@ -223,3 +223,6 @@ WinAPE, JavaCPC or Retro Virtual Machine. In WinAPE:
 4. **Expected result:** after loading three lines of text, after a key a reset (started
    with `RUN`). With `hello_cpc_bas.cdt` the Basic `LOADER` is loaded first, then it loads
    the code.
+
+For a real CPC, `tools/tape2wav.py` converts a `.cdt` to sound, see
+[Tapes as sound](../tape2wav.md).

@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Martin Pokorný
 # SPDX-License-Identifier: GPL-3.0-only  (see pypasmo/__init__.py and LICENSE)
 """ZX Spectrum output: .tap, .tzx, .pzx, +3DOS, .sna, Spectrum 128K banks."""
-from .common import PCW_DISK_SPEC, AsmError, cpm_dsk, cpm_name, image, option, split_tap
+from .common import PCW_DISK_SPEC, AsmError, cpm_dsk, cpm_name, image, option, readable, split_tap
 
 
 def plus3dos(lo, data, autostart=None):
@@ -25,7 +25,12 @@ def plus3dos(lo, data, autostart=None):
 
 
 # --- ZX Spectrum .tap (the same as tap.cxx and spectrum.cxx in Pasmo) ---
+FIXED_BANKS = {5: 0x4000, 2: 0x8000}     # 128K: these banks are always also at this address
+
+
 def tap_block(flag, data):
+    if len(data) > 0xFFFD:                       # the 16 bit length counts also 2 more bytes
+        raise AsmError(f"a block of {len(data)} bytes is too long for a tape, the most is 65533")
     body = bytes([flag]) + bytes(data)
     check = 0
     for b in body:
@@ -157,18 +162,66 @@ def tap_listed_blocks(asm, basic_loader_too, fmt):
     loads = tap_loads(asm.tape_blocks)
     code = [start for start, screen in loads if not screen]
     basic = tape_blocks_loader(asm.tape_blocks, asm.entry)
+    blocks = tap_listed_data(asm)
     if basic_loader_too:
         tape_warnings(asm, fmt, [start for start, screen in loads], basic, min(code) - 1 if code else None)
     else:
         tape_warnings(asm, fmt, [start for start, screen in loads])
-    out = tap_basic(basic) if basic_loader_too else b""
+    return (tap_basic(basic) if basic_loader_too else b"") + blocks
+
+
+def listed_bank(asm, name, start, length, bank):
+    """The 128K bank of a TAPE_BLOCK block, which the loader pages in at C000h: the bank at
+    C000h-FFFFh, 0 for a block that starts below (it is always at its address)."""
+    name = readable(name)
+    if start < 0xC000:
+        fixed = 5 if start >= 0x4000 else None
+        fixed = 2 if start >= 0x8000 else fixed
+        if bank not in (None, fixed):
+            raise AsmError(f'TAPE_BLOCK "{name}": {start:04X}h is '
+                           + ("in the ROM" if fixed is None else f"always in bank {fixed}") + f", not in bank {bank}")
+        return 0
+    if bank is None and asm.banks:
+        raise AsmError(f'TAPE_BLOCK "{name}": which BANK is at {start:04X}h? Write the start as a label, or '
+                       "the bank after the length")
+    code = asm.banks.get(bank, ()) if bank else asm.mem
+    if (bank or asm.banks) and not any(start <= a < start + length for a in code):
+        raise AsmError(f'TAPE_BLOCK "{name}": no code in bank {bank} at {start:04X}h, length {length}')
+    return bank or 0
+
+
+def tap_listed_data(asm):
+    """The tap blocks of TAPE_BLOCK / TAPE_BLOCK_SCREEN / TAP_INCLUDE."""
+    out, normal = b"", dict(asm.mem)
+    for bank, fixed in FIXED_BANKS.items():          # the code of BANK 5 / BANK 2 is also there
+        normal.update((a - 0xC000 + fixed, b) for a, b in asm.banks.get(bank, {}).items())
     for kind, name, *rest in asm.tape_blocks:
         if kind == "tap":
             out += rest[0]
-        else:
-            start, length = rest
-            out += tap_code(start, bytes(asm.mem.get(a, 0) for a in range(start, start + length)), name)
+            continue
+        start, length, bank = rest
+        mem = asm.banks.get(listed_bank(asm, name, start, length, bank), normal)
+        out += tap_code(start, bytes(mem.get(a, 0) for a in range(start, start + length)), name)
     return out
+
+
+def tap128_listed_blocks(asm, basic_loader_too, fmt):
+    """The 128K tapes with TAPE_BLOCK / TAP_INCLUDE and code in BANK: the listed blocks (+ the
+    128K loader with the bank of each block; the CODE blocks of TAP_INCLUDE go to bank 0)."""
+    check_bank_overlap(asm)
+    blocks = tap_listed_data(asm)
+    loads = tap_loads(asm.tape_blocks)
+    starts = [start for start, screen in loads]
+    if not basic_loader_too:
+        tape_warnings(asm, fmt, starts)
+        return blocks
+    banks = []
+    for item in asm.tape_blocks:
+        banks += [0] * len(tap_loads([item])) if item[0] == "tap" else [listed_bank(asm, *item[1:])]
+    lo = min([start for start, screen in loads if not screen] + [0xC000])
+    basic = spectrum128_loader(lo, banks, asm.entry, any(screen for start, screen in loads))
+    tape_warnings(asm, fmt, starts, basic, lo - 1, extra=20)      # + the variables a, b, c
+    return tap_basic(basic) + blocks
 
 
 # --- ZX Spectrum 48K snapshots (--sna-48k, --z80-48k, pypasmo extension) ---
@@ -217,7 +270,8 @@ def spectrum48_state(asm, fmt, also=()):
     if lo < 0x4000:
         raise AsmError(f"{option(fmt)}: code at 0000h-3FFFh, that is the ROM")
     entry = lo if asm.entry is None else asm.entry
-    ramtop = lo - 1 if lo - 1 >= SNA_MIN_RAMTOP else 0xFF57
+    clear = min(lo - 1, 0xBFFF) if asm.banks else lo - 1          # the stack must not be paged out
+    ramtop = clear if clear >= SNA_MIN_RAMTOP else 0xFF57
     sp = ramtop + 1 - len(SNA_STACK)
     used = set(asm.mem) | set(also)
     if any(sp - 2 <= a <= ramtop for a in used):
@@ -266,8 +320,7 @@ def spectrum128_state(asm, fmt):
     (ROM 1) with paging not locked (7FFDh and BANKM = 10h), so the program can page the
     banks; 4000h-7FFFh is bank 5, 8000h-BFFFh bank 2, C000h-FFFFh bank 0, the code of
     BANK n goes to bank n."""
-    fixed = {5: 0x4000, 2: 0x8000}                   # banks 5 and 2 are also at 4000h / 8000h
-    also = {a - 0xC000 + at for bank, at in fixed.items() for a in asm.banks.get(bank, {})}
+    also = {a - 0xC000 + at for bank, at in FIXED_BANKS.items() for a in asm.banks.get(bank, {})}
     ram, r = spectrum48_state(asm, fmt, also)
     if 0x5B5C in asm.mem or 0x5B5C in also:
         raise AsmError(f"{option(fmt)}: the code uses 5B5Ch, the system variable BANKM of the 128K")
@@ -283,9 +336,9 @@ def spectrum128_state(asm, fmt):
     for bank in range(8):
         page = pages.get(bank, bytearray(0x4000))
         for a, b in asm.banks.get(bank, {}).items():
-            if bank in fixed and a - 0xC000 + fixed[bank] in asm.mem:
+            if bank in FIXED_BANKS and a - 0xC000 + FIXED_BANKS[bank] in asm.mem:
                 raise AsmError(f"{option(fmt)}: BANK {bank} at {a:04X}h and the code at "
-                               f"{a - 0xC000 + fixed[bank]:04X}h are the same byte of bank {bank}")
+                               f"{a - 0xC000 + FIXED_BANKS[bank]:04X}h are the same byte of bank {bank}")
             page[a - 0xC000] = b
         banks[bank] = bytes(page)
     return banks, r
@@ -351,16 +404,21 @@ def z80(asm, k128=False):
 
 
 # --- ZX Spectrum 128K: BANK, --tap128, --tapbas128 (from the Pasmo 0.5.5.paged fork) ---
+def check_bank_overlap(asm):
+    """Banks 5 and 2 are also at 4000h / 8000h: the same byte twice is an error."""
+    for bank, fixed in FIXED_BANKS.items():
+        for a in asm.banks.get(bank, {}):
+            if a - 0xC000 + fixed in asm.mem:
+                raise AsmError(f"BANK {bank} at {a:04X}h and the code at {a - 0xC000 + fixed:04X}h "
+                               f"are the same byte of bank {bank}")
+
+
 def spectrum128_blocks(asm):
     """Code blocks (bank, start, data) of a program that uses BANK: 4000h-7FFFh is
     bank 5, 8000h-BFFFh bank 2, C000h-FFFFh bank 0 or the bank set by BANK."""
     if any(a < 0x4000 for a in asm.mem):
         raise AsmError("code at 0000h-3FFFh: that is ROM on the Spectrum 128K")
-    for bank, fixed in ((5, 0x4000), (2, 0x8000)):        # banks 5 and 2 are also at 4000h / 8000h
-        for a in asm.banks.get(bank, {}):
-            if a - 0xC000 + fixed in asm.mem:
-                raise AsmError(f"BANK {bank} at {a:04X}h and the code at {a - 0xC000 + fixed:04X}h "
-                               f"are the same byte of bank {bank}")
+    check_bank_overlap(asm)
     blocks = []
     for lo, hi, bank in ((0x4000, 0x7FFF, 5), (0x8000, 0xBFFF, 2), (0xC000, 0xFFFF, 0)):
         part = {a: b for a, b in asm.mem.items() if lo <= a <= hi}
@@ -371,7 +429,7 @@ def spectrum128_blocks(asm):
     return sorted(blocks)
 
 
-def spectrum128_loader(lo, banks, entry):
+def spectrum128_loader(lo, banks, entry, screen=False):
     """Basic loader of the 0.5.5.paged fork. Line 1 holds machine code in a REM that
     pages in the bank from RASP (23608) and keeps BANKM (23388) up to date:
         1 REM <DI: LD A,(23388): AND F8h: LD B,A: LD A,(23608): OR B: LD (23388),A:
@@ -382,6 +440,8 @@ def spectrum128_loader(lo, banks, entry):
         50 IF b<8 THEN POKE 23608,b: RANDOMIZE USR c: LOAD "" CODE: GO TO 40
         60 POKE 23608,0: RANDOMIZE USR c: POKE 23608,a[: RANDOMIZE USR entry]
         110 DATA <bank of each code block>, 8
+    With a loading screen (TAPE_BLOCK_SCREEN) line 20 ends with POKE 23739,111 (no "Bytes:"
+    messages over the picture) and line 60 has POKE 23739,244 (the ROM value) before the start.
     Numbers are written as VAL "n" like in the fork."""
     REM, CLEAR, LET, PEEK, READ, IF, THEN, POKE, RANDOMIZE, USR, LOAD, CODE, GOTO, DATA = (
         b"\xEA", b"\xFD", b"\xF1", b"\xBE", b"\xE3", b"\xFA", b"\xCB", b"\xF4", b"\xF9", b"\xC0",
@@ -394,7 +454,8 @@ def spectrum128_loader(lo, banks, entry):
     basic = basic_line(1, REM + switch)
     basic += basic_line(10, CLEAR + val(lo - 1) + b":" + LET + b"c=(" + PEEK + val(23635) + b"+"
                         + val(256) + b"*" + PEEK + val(23636) + b")+" + val(5))
-    basic += basic_line(20, LET + b"a=" + PEEK + val(23608))
+    quiet = b":" + POKE + val(23739) + b"," + val(111) if screen else b""
+    basic += basic_line(20, LET + b"a=" + PEEK + val(23608) + quiet)
     basic += basic_line(40, READ + b"b")
     basic += basic_line(50, IF + b"b<" + val(8) + THEN + POKE + val(23608) + b",b:" + RANDOMIZE
                         + USR + b"c:" + LOAD + b'""' + CODE + b":" + GOTO + val(40))
@@ -402,6 +463,8 @@ def spectrum128_loader(lo, banks, entry):
     # bank at C000h, so code of bank 0 at C000h did not run); no STOP: the program runs
     # to its end, "0 OK" (the fork: "9 STOP statement" after GO TO 40 in line 70)
     end = POKE + val(23608) + b"," + val(0) + b":" + RANDOMIZE + USR + b"c:" + POKE + val(23608) + b",a"
+    if screen:
+        end += b":" + POKE + val(23739) + b"," + val(244)
     if entry is not None:
         end += b":" + RANDOMIZE + USR + val(entry)
     basic += basic_line(60, end)
@@ -430,7 +493,14 @@ def memmap_text(asm):
             out.append(f"  bank {bank}  used: {used(part)}")
         out.append("Blocks of --tap-128k / --tap-wloader-128k (bank, start, length):")
         try:
-            for bank, start, data in spectrum128_blocks(asm):
+            for kind, name, *rest in asm.tape_blocks:                # TAPE_BLOCK, TAP_INCLUDE
+                if kind == "tap":
+                    out.append(f"  file {name}")
+                    continue
+                start, length, bank = rest
+                bank = listed_bank(asm, name, start, length, bank) if start >= 0xC000 else 2 if start >= 0x8000 else 5
+                out.append(f"  bank {bank}  {start:04X}h  {length:5} bytes  {readable(name)}")
+            for bank, start, data in () if asm.tape_blocks else spectrum128_blocks(asm):
                 out.append(f"  bank {bank}  {start:04X}h  {len(data):5} bytes")
         except AsmError as e:
             out.append(f"  {e}")
@@ -439,10 +509,13 @@ def memmap_text(asm):
 
 def tap128(asm, name, basic_loader_too, fmt=None):
     """--tap128 / --tapbas128: without BANK the same as --tap / --tapbas (like the fork),
-    with BANK one CODE block "bankN.tap" per bank and page (+ the 128K loader). fmt: the
-    format for the messages (--tzx-128k ... use these tap blocks too)."""
+    with BANK one CODE block "bankN.tap" per bank and page (+ the 128K loader), or the
+    blocks of TAPE_BLOCK. fmt: the format for the messages (--tzx-128k ... use these tap
+    blocks too)."""
     lo, data = image(asm.mem)
     fmt = fmt or ("tapbas128" if basic_loader_too else "tap128")
+    if asm.tape_blocks:
+        return (tap128_listed_blocks if asm.banks else tap_listed_blocks)(asm, basic_loader_too, fmt)
     if not asm.banks:
         code = tap_code(lo, data, name)
         basic = basic_loader(lo, asm.entry)
@@ -452,7 +525,7 @@ def tap128(asm, name, basic_loader_too, fmt=None):
     blocks = spectrum128_blocks(asm)
     out = b""
     if basic_loader_too:
-        lo = min(b[1] for b in blocks)
+        lo = min([b[1] for b in blocks] + [0xC000])     # the Basic stack must not be paged out
         basic = spectrum128_loader(lo, [b[0] for b in blocks], asm.entry)
         tape_warnings(asm, fmt, [], basic, lo - 1, extra=20)     # + the variables a, b, c
         out = tap_basic(basic)

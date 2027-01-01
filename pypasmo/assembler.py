@@ -5,10 +5,10 @@
 import re
 from pathlib import Path
 
-from .common import (BLOCK_END, BLOCK_START, DIRECTIVES, EXT_DIRECTIVES, FORK_DIRECTIVES, MNEMONICS, ZX81_CODES,
-                     RESERVED, AsmError, readable, split_tap)
+from .common import (BLANKS, BLOCK_END, BLOCK_START, DIRECTIVES, EXT_DIRECTIVES, FORK_DIRECTIVES, MNEMONICS,
+                     RESERVED, ZX81_CODES, AsmError, readable, split_tap)
 from .expr import Expr
-from .lexer import after_keyword, lex, split_commas, split_text_args, subst_idents
+from .lexer import after_keyword, lex, split_commas, split_text_args, subst_idents, without_comment
 from .z80 import Z80Encoder, parse_operand, tstates
 
 MAX_ERRORS = 10
@@ -19,12 +19,31 @@ STOP_WORDS = {"IF", "IFDEF", "IFNDEF", "IFB", "IFNB", "ELSE", "ELSEIF", "ENDIF",
               ".DEPHASE", "END"}
 
 
+# a line with a file name, which may be written without quotes
+FILE_LINE = re.compile(r"(?i)\s*(?:[A-Za-z_?@.][\w?@.$]*(?::\s*|\s+))?(?:INCLUDE|INCBIN|TAP_INCLUDE)(?![\w?@.$:])")
+
 MAX_NESTING = 1000      # MACRO / REPT / IRP levels (a recursive macro without an end)
+
+
+# a line with DG (also after a label with '##') up to its pattern
+DG_LINE = re.compile(r"(?i)^\s*(?:[0-9]+\s+)?(?:[A-Za-z_?@.][\w?@.$]*(?:\s*##\s*[\w?@.$]+)*(?:\s*:\s*|\s+))?DG(?![\w?@.$:])")
 
 
 def strip_line_number(text):
     """A line number from old assemblers before the statement ("10 db 1") is ignored."""
-    return re.sub(r"^[0-9]+", "", text) if re.match(r"^[0-9]+\s", text) else text
+    return re.sub(r"^[0-9]+(?=\s|;|$)", "", text)
+
+
+def lex_line(text):
+    """The tokens of a line. A file name without quotes that lex() can not read (gfx\\a.bin,
+    it's.asm, 99.asm) is left out: the directives take the name from the text, as in Pasmo."""
+    try:
+        return lex(text)
+    except AsmError:
+        m = FILE_LINE.match(text)
+        if not m:
+            raise
+        return lex(text[:m.end()])
 
 
 class StopPass(Exception):
@@ -46,11 +65,12 @@ class Assembler(Z80Encoder):
     entry (address from END or None), warnings, listing, publics."""
 
     def __init__(self, nocase=False, include_dirs=(), predefined=None, bracket=False,
-                 alocal=False, w8080=False, werror=False, pasmo_syntax=False, base=0):
+                 alocal=False, w8080=False, werror=False, pasmo_syntax=False, warn_unused=False,
+                 base=0):
         # the arguments, to assemble the same source again (--prl)
         self.options = dict(nocase=nocase, include_dirs=include_dirs, predefined=predefined,
                             bracket=bracket, alocal=alocal, w8080=w8080, werror=werror,
-                            pasmo_syntax=pasmo_syntax)
+                            pasmo_syntax=pasmo_syntax, warn_unused=warn_unused)
         # --pasmo-syntax-055: no EXT_DIRECTIVES and INCBIN offset, FORK_DIRECTIVES are names
         self.pasmo_syntax = pasmo_syntax
         off = FORK_DIRECTIVES if pasmo_syntax else set()
@@ -65,9 +85,11 @@ class Assembler(Z80Encoder):
         self.alocal = alocal
         self.w8080 = w8080
         self.werror = werror
+        self.warn_unused = warn_unused
         self.symbols = dict(self.predefined)
         self.symkind = {k: "equ" for k in self.predefined}
         self.label_bank = {}     # label: its 128K RAM bank (BANK_OF), None outside the RAM
+        self.label_pages = {}    # label: the 16 KB pages of its address and of its bytes (PHASE)
         self.label_loc = {}      # label: ("file:line" where it is defined, BANK) (--dbgsym-sld)
         self.src_files = {}      # file name in "file:line": the path of the file
         self.warnings = []
@@ -108,10 +130,12 @@ class Assembler(Z80Encoder):
 
     def is_defined(self, name):
         r = self.resolve(name)
+        self.used.add(r)
         return r in self.defined_now or r in self.predefined
 
     def get_symbol(self, name, required, ignored):
         r = self.resolve(name)
+        self.used.add(r)
         # a required value (ORG, DS, IF ...) must be defined above, as in Pasmo; the value
         # of a later definition from the previous pass is only for code
         if r in self.symbols and (r in self.defined_now or not required and self.symkind.get(r) != "defl"):
@@ -122,9 +146,9 @@ class Assembler(Z80Encoder):
             raise AsmError(f"undefined symbol {name}")
         return 0
 
-    def define(self, name, value, kind, dollar=False):
+    def define(self, name, value, kind, dollar=False, report=True):
         """kind: 'label', 'equ' or 'defl'. dollar=True: the name was written with '$'
-        (like h$l) and may match a reserved word."""
+        (like h$l) and may match a reserved word. report=False: not for --warn-unused."""
         if not dollar and self.norm(name).upper() in self.reserved:
             raise AsmError(f"{name} is a reserved word")
         n = self.norm(name)
@@ -147,6 +171,9 @@ class Assembler(Z80Encoder):
         self.symbols[r] = value
         self.symkind[r] = kind
         self.defined_now.add(r)
+        if report:
+            shown = r if r == self.last_label + n else name          # .name: main.name
+            self.defined_at.setdefault(r, (self.loc, "label" if kind == "label" else "symbol", shown))
         if self.final and kind in ("label", "equ"):
             self.label_loc[r] = (self.top_loc(), self.bank)
         if kind == "label":
@@ -155,6 +182,7 @@ class Assembler(Z80Encoder):
             load = (value + self.phase_off) & 0xFFFF     # BANK_OF: where the bytes are loaded
             self.label_bank[r] = (self.bank if load >= 0xC000 else 2 if load >= 0x8000
                                   else 5 if load >= 0x4000 else None)
+            self.label_pages[r] = (value >> 14, load >> 14)
 
     def bank_of(self, name, required, ignored):
         """BANK_OF label (pypasmo extension): the ZX Spectrum 128K RAM bank of a label: the
@@ -196,6 +224,16 @@ class Assembler(Z80Encoder):
     def warn(self, msg):
         if self.final:
             self.warnings.append(f"{self.loc}: warning: {msg}")
+
+    def check_unused(self):
+        """--warn-unused (pypasmo extension): the symbols that nothing uses, except PUBLIC, -E,
+        the fields of STRUCT and the counter of REPT. A label in a macro (or REPT) is unused
+        when no expansion uses it, and it is reported once."""
+        used = self.used | {self.norm(p) for p in self.publics}
+        used_at = {at for r, at in self.defined_at.items() if r in used}
+        for loc, what, name in dict.fromkeys(self.defined_at.values()):
+            if (loc, what, name) not in used_at:
+                self.warnings.append(f"{loc}: warning: {what} {name} is never used")
 
     # ---------- output ----------
     def emit(self, data, listed=None, t=""):
@@ -249,16 +287,18 @@ class Assembler(Z80Encoder):
 
     # ---------- source files ----------
     def find_file(self, name, rel_to):
+        """The path of an INCLUDE / INCBIN file. The name is a piece of the source (latin-1, one
+        character per byte): in a UTF-8 source it has to be decoded."""
         for base in [Path.cwd(), Path(rel_to).parent] + self.include_dirs:
-            p = base / name
-            if p.is_file():
-                return p
-        raise AsmError(f"file {name} not found")
+            for p in (base / readable(name), base / name):
+                if p.is_file():
+                    return p
+        raise AsmError(f"file {readable(name)} not found")
 
     @staticmethod
     def file_arg(text):
         """File name of INCLUDE / INCBIN: "name", 'name' or up to the first blank."""
-        text = text.strip()
+        text = text.strip(BLANKS)
         if text and text[0] in "'\"":
             end = text.find(text[0], 1)
             if end < 0:
@@ -270,7 +310,7 @@ class Assembler(Z80Encoder):
         if not name:
             raise AsmError("missing file name")
         if rest.strip():
-            raise AsmError(f"unexpected text after the file name: {rest.strip()}")
+            raise AsmError(f"unexpected text after the file name: {readable(rest.strip(BLANKS))}")
         return name
 
     def load(self, path, depth=0, text=None):
@@ -280,7 +320,8 @@ class Assembler(Z80Encoder):
         if text is None:
             # Pasmo works with bytes: latin-1 maps each byte to one character, so
             # strings keep their bytes (a UTF-8 "é" gives C3h A9h, as in Pasmo).
-            text = Path(path).read_text(encoding="latin-1")
+            text = Path(path).read_bytes().decode("latin-1")    # (read_text: a CR would end a line)
+            text = text.removeprefix("\xef\xbb\xbf")       # the UTF-8 mark (BOM) of some editors
         lines = []
         name = Path(path).name                       # in messages "file:line"
         if self.src_files.get(name, str(path)) != str(path):
@@ -293,14 +334,14 @@ class Assembler(Z80Encoder):
             raw = raw[:-1] if raw.endswith("\r") else raw
             loc = f"{name}:{no}"
             try:
-                toks = lex(strip_line_number(raw))
+                toks = lex_line(strip_line_number(raw))
             except AsmError:
                 toks = []
             kw, at = self.keyword(toks)
             if kw == "INCLUDE":
                 try:
                     rest = after_keyword(strip_line_number(raw), "INCLUDE")
-                    inc = self.find_file(self.file_arg(rest.split(";")[0]), path)
+                    inc = self.find_file(self.file_arg(without_comment(rest)), path)
                 except AsmError as e:
                     raise AsmError(f"{loc}: {e}") from None
                 lines.append((loc, raw, 0))
@@ -354,6 +395,8 @@ class Assembler(Z80Encoder):
             e = AsmError("\n".join(errors))
             e.errors = errors
             raise e
+        if self.warn_unused:
+            self.check_unused()
         if self.werror and self.warnings:
             raise AsmError("warnings treated as errors (--werror):\n" + "\n".join(self.warnings))
         return self.mem
@@ -366,6 +409,8 @@ class Assembler(Z80Encoder):
         self.listing_src = {}    # listing index: ("file:line", BANK, $) (--dbgsym-sld)
         self.warnings = []
         self.defined_now = set(self.predefined)
+        self.used = set()        # symbols with a use in this pass (--warn-unused)
+        self.defined_at = {}     # symbol: ("file:line", "label" or "symbol", name to show)
         self.macros = {}
         self.scopes = []         # local name maps (PROC, macro, REPT, IRP)
         self.scope_kind = []
@@ -383,7 +428,7 @@ class Assembler(Z80Encoder):
         self.displays = []       # DISPLAY texts of the last pass
         self.routine = None      # [label, T-states] of a simple routine (listing)
         self.routine_totals = {}  # listing index of its RET: (label, T-states)
-        self.tape_blocks = []     # ("code"|"screen", name, start, length) or ("tap", file, data)
+        self.tape_blocks = []     # ("code"|"screen", name, start, length, bank or None) or ("tap", file, data)
         self.screen_locs = []    # (where, file data or None) of TAPE_BLOCK_SCREEN
         self.screen_file = False  # a TAPE_BLOCK_SCREEN file is at 4000h-5AFFh
         self.frames = [Frame(self.lines)]
@@ -401,7 +446,8 @@ class Assembler(Z80Encoder):
         except AsmError as e:
             self.errors.append(str(e))
         for loc, data in self.screen_locs if final else ():
-            if data is None and any(a not in self.mem for a in range(0x4000, 0x5B00)):
+            bank5 = self.banks.get(5, {})        # the same memory at C000h
+            if data is None and any(a not in self.mem and a + 0x8000 not in bank5 for a in range(0x4000, 0x5B00)):
                 self.warnings.append(f"{loc}: warning: TAPE_BLOCK_SCREEN: the code does not fill 4000h-5AFFh")
 
     def active(self):
@@ -430,7 +476,7 @@ class Assembler(Z80Encoder):
                 self.statement(text, f)
             except AsmError as e:
                 # skip the line and go on (in every pass, so the addresses stay the same)
-                self.errors.append(f"{loc}: {e}\n    {readable(text.strip())}")
+                self.errors.append(f"{loc}: {e}\n    {readable(text.strip(BLANKS))}")
                 if len(self.errors) > MAX_ERRORS or self.stops_pass(text):
                     raise StopPass from None
 
@@ -468,6 +514,13 @@ class Assembler(Z80Encoder):
             self.close_frame_scope(f)
             self.end_autolocal_block()   # ENDM ends an autolocal block
 
+    def subst_line(self, line, func, join):
+        """subst_idents for a line of MACRO / IRP; '##' in the pattern of DG are two ones."""
+        m = None if self.pasmo_syntax else DG_LINE.match(line)
+        if not m:
+            return subst_idents(line, func, join)
+        return subst_idents(m.group(), func, join) + subst_idents(line[m.end():], func, join=False)
+
     def collect_block(self, f):
         """Read the body of MACRO / REPT / IRP up to the matching ENDM."""
         body, depth = [], 1
@@ -498,7 +551,7 @@ class Assembler(Z80Encoder):
         free = r"\.ERROR|\.WARNING" if self.pasmo_syntax else r"\.ERROR|\.WARNING|DG"
         m = re.match(r"(?i)^(\s*(?:[A-Za-z_?@.][\w?@.$]*:?\s+)?)(" + free + r")(?![\w?@.$])", text)
         try:
-            toks = lex(text[:m.end()] if m else text)
+            toks = lex(text[:m.end()]) if m else lex_line(text)
         except AsmError:
             if self.active():
                 raise
@@ -506,12 +559,25 @@ class Assembler(Z80Encoder):
 
         # --- conditional assembly (also tracked in skipped branches because of nesting)
         kw, at = self.keyword(toks)
-        if (kw is None and toks and toks[0].up() in ("IFB", "IFNB", "ELSEIF") and self.ext_directive(toks[0])
-                and not (len(toks) > 1 and (toks[1].kind == "op" and toks[1].val == ":"
-                                            or toks[1].up() in ("EQU", "DEFL", "MACRO")))):
-            kw, at = toks[0].up(), 0             # IFB, IFNB, ELSEIF (pypasmo extension, not reserved)
+        if toks and toks[0].up() in ("IFB", "IFNB", "ELSEIF") and self.ext_directive(toks[0]):
+            # pypasmo extension, not reserved: a label before ':', EQU ... or an instruction
+            # (IFB / IFNB: the instruction is the macro argument)
+            as_label = ("EQU", "DEFL", "MACRO") if toks[0].up() != "ELSEIF" else self.keywords
+            if not (len(toks) > 1 and (toks[1].kind == "op" and toks[1].val == ":" or toks[1].up() in as_label)):
+                kw, at = toks[0].up(), 0
+        elif kw is None and toks and toks[0].kind == "id":
+            # the same after a label ("l1: ifb x"), but not in "assert elseif" or a macro argument
+            k = 2 if len(toks) > 1 and toks[1].kind == "op" and toks[1].val == ":" else 1
+            if (len(toks) > k and toks[k].up() in ("IFB", "IFNB", "ELSEIF") and self.ext_directive(toks[k])
+                    and (k == 2 or not self.ext_directive(toks[0]) and self.norm(toks[0].val) not in self.macros)):
+                kw, at = toks[k].up(), k
         if kw in ("IF", "IFDEF", "IFNDEF", "IFB", "IFNB", "ELSE", "ELSEIF", "ENDIF"):
             arg = toks[at + 1:]
+            if at and self.active():             # a label (pypasmo extension)
+                if kw in ("ELSE", "ELSEIF"):
+                    raise AsmError(f"a label before {kw}")
+                if kw != "ENDIF":
+                    self.define(toks[0].val, self.pc, "label", "$" in toks[0].raw)
             if kw in ("IF", "IFDEF", "IFNDEF", "IFB", "IFNB"):
                 if not self.active():
                     self.cond.append([False, True])
@@ -549,6 +615,8 @@ class Assembler(Z80Encoder):
                 c[2:] = [True]                   # ELSE seen (for ELSEIF)
             else:
                 self.cond.pop()
+                if at and self.active():
+                    self.define(toks[0].val, self.pc, "label", "$" in toks[0].raw)
             self.list_line(None, [])
             return
         if not self.active():
@@ -660,10 +728,10 @@ class Assembler(Z80Encoder):
         call_args = split_text_args(text[m.end():]) if m else []
         state = {"args": call_args}
 
-        def subst(line):
+        def subst(line, join=True):
             args = state["args"]
             bind = {p: (args[k] if k < len(args) else "") or defaults.get(p, "") for k, p in enumerate(params)}
-            return subst_idents(line, lambda w: bind.get(self.norm(w)))
+            return self.subst_line(line, lambda w: bind.get(self.norm(w)), join)
         f = Frame(body, "macro", subst)
         f.state = state
         self.list_line(None, [])
@@ -690,7 +758,7 @@ class Assembler(Z80Encoder):
                 if it["first"]:
                     self.new_local(var)
                     it["first"] = False
-                self.define(var, it["v"], "defl")
+                self.define(var, it["v"], "defl", report=False)
                 it["v"] = (it["v"] + step) & 0xFFFF
             f.on_iter = on_iter
         self.push_frame(f)
@@ -708,9 +776,9 @@ class Assembler(Z80Encoder):
         outer = frame.subst
         it = {"k": -1}
 
-        def subst(line):
-            line = outer(line) if outer else line
-            return subst_idents(line, lambda w: values[it["k"]] if self.norm(w) == param else None)
+        def subst(line, join=True):
+            line = outer(line, join=False) if outer else line
+            return self.subst_line(line, lambda w: values[it["k"]] if self.norm(w) == param else None, join)
 
         def on_iter():
             it["k"] += 1
@@ -770,7 +838,7 @@ class Assembler(Z80Encoder):
             text = frame.subst(raw) if frame.subst else raw
             if self.final:
                 self.listing.append((None, [], "", text, len(self.frames) - 1))
-            toks = lex(text)
+            toks = lex(strip_line_number(text))
             if not toks:
                 continue
             kw, at = self.keyword(toks)
@@ -781,7 +849,7 @@ class Assembler(Z80Encoder):
             if kw not in ("DB", "DEFB", "DEFM", "DW", "DEFW", "DS", "DEFS"):
                 raise AsmError(f"{loc}: only DB, DW and DS can be used in STRUCT")
             if at:                                   # field label
-                self.define(f"{name}.{toks[0].val}", size, "equ")
+                self.define(f"{name}.{toks[0].val}", size, "equ", report=False)
             parts = split_commas(toks[at + 1:])
             if kw in ("DB", "DEFB", "DEFM"):
                 size += sum(len(q[0].val) if len(q) == 1 and q[0].kind == "str" else 1
@@ -792,7 +860,7 @@ class Assembler(Z80Encoder):
                 if not parts or not parts[0]:
                     raise AsmError(f"{loc}: DS needs a size")
                 size += self.expr(parts[0], required=True)
-        self.define(name, size, "equ")
+        self.define(name, size, "equ", report=False)
 
     def d_ends(self, args, text, frame):
         raise AsmError("ENDS without STRUCT")
@@ -884,17 +952,19 @@ class Assembler(Z80Encoder):
         self.list_line(None, [])
 
     def d_tape_block(self, args, text, frame, screen=False):
-        """TAPE_BLOCK "name", start, length (pypasmo extension): a CODE block on the tape
-        with bytes of the assembled code. With TAPE_BLOCK the tape formats write only the
-        listed blocks, in this order."""
+        """TAPE_BLOCK "name", start, length[, bank] (pypasmo extension): a CODE block on the
+        tape with bytes of the assembled code. With TAPE_BLOCK the tape formats write only the
+        listed blocks, in this order. Without bank it is the bank of the first label in start
+        (None: no label there, or in another 16 KB page than start: base+4000h)."""
         parts = split_commas(args)
-        what = 'TAPE_BLOCK_SCREEN needs: "name"[, "file"]' if screen else 'TAPE_BLOCK needs: "name", start, length'
-        if (len(parts) not in ((1, 2) if screen else (3,))
+        what = 'TAPE_BLOCK_SCREEN needs: "name"[, "file"]' if screen else 'TAPE_BLOCK needs: "name", start, length[, bank]'
+        if (len(parts) not in ((1, 2) if screen else (3, 4))
                 or any(len(p) != 1 or p[0].kind != "str" for p in parts[:2 if screen else 1])):
             raise AsmError(what)
         name = parts[0][0].val
         if len(name) > 10:
             raise AsmError(f"{what.split()[0]}: the name {readable(name)} is longer than 10 characters")
+        bank = None
         if screen:
             start, length = 0x4000, 6912
             data = None
@@ -902,7 +972,7 @@ class Assembler(Z80Encoder):
                 # the picture file: like ORG 4000h + INCBIN, but $ stays where it is
                 data = self.find_file(parts[1][0].val, self.path).read_bytes()
                 if len(data) != 6912:
-                    raise AsmError(f"TAPE_BLOCK_SCREEN: {parts[1][0].val} has {len(data)} bytes, not 6912")
+                    raise AsmError(f"TAPE_BLOCK_SCREEN: {readable(parts[1][0].val)} has {len(data)} bytes, not 6912")
                 if any(a in self.mem for a in range(0x4000, 0x5B00)):
                     raise AsmError("TAPE_BLOCK_SCREEN: there is code at 4000h-5AFFh already")
                 for i, b in enumerate(data):
@@ -910,10 +980,19 @@ class Assembler(Z80Encoder):
                 self.screen_file = True
             self.screen_locs.append((self.loc, data))
         else:
-            start, length = (self.expr(p) for p in parts[1:])   # also labels below
+            start, length = (self.expr(p) for p in parts[1:3])   # also labels below
             if self.final and not (0 < length and start + length <= 0x10000):
                 raise AsmError(f"TAPE_BLOCK: wrong block {start:04X}h, length {length}")
-        self.tape_blocks.append(("screen" if screen else "code", name, start, length))
+            if len(parts) > 3:
+                bank = self.expr(parts[3])
+                if self.final and bank > 7:
+                    raise AsmError(f"TAPE_BLOCK: bank {bank}, allowed 0..7")
+            else:
+                labels = [self.resolve(t.val) for t in parts[1] if t.kind == "id"]
+                first = next((r for r in labels if r in self.label_bank), None)
+                if first is not None and start >> 14 in self.label_pages[first]:
+                    bank = self.label_bank[first]
+        self.tape_blocks.append(("screen" if screen else "code", name, start, length, bank))
         self.list_line(None, [])
 
     def d_tape_block_screen(self, args, text, frame):
@@ -924,10 +1003,10 @@ class Assembler(Z80Encoder):
     def d_tap_include(self, args, text, frame):
         """TAP_INCLUDE file (pypasmo extension): the blocks of a .tap file go unchanged on
         the tape at this place, between the TAPE_BLOCK blocks (e.g. an own Basic loader)."""
-        name = self.file_arg(after_keyword(text, "TAP_INCLUDE").split(";")[0])
+        name = self.file_arg(without_comment(after_keyword(text, "TAP_INCLUDE")))
         data = self.find_file(name, self.path).read_bytes()
-        split_tap(data, name)
-        self.tape_blocks.append(("tap", name, data))
+        split_tap(data, readable(name))
+        self.tape_blocks.append(("tap", readable(name), data))
         self.list_line(None, [])
 
     def d_db(self, args, text, frame):
@@ -998,13 +1077,16 @@ class Assembler(Z80Encoder):
     def d_dw(self, args, text, frame):
         data = []
         for part in split_commas(args) or [[]]:          # DW alone: an error, as in Pasmo
-            data += self.word(part)
+            unset = len(part) == 1 and part[0].kind == "op" and part[0].val == "?"
+            data += [None, None] if unset else self.word(part)
         self.emit(data)
 
     def d_ds(self, args, text, frame):
         parts = split_commas(args)
         if not parts or not parts[0]:
             raise AsmError("DS needs a size")
+        if len(parts) > 2:
+            raise AsmError("DS needs: size[, fill byte]")
         count = self.expr(parts[0], required=True)
         if len(parts) > 1 and len(parts[1]) == 1 and parts[1][0].kind == "op" and parts[1][0].val == "?":
             fill = None                  # DS n,? only reserves space, like DB ?
@@ -1018,7 +1100,7 @@ class Assembler(Z80Encoder):
         self.emit([fill] * count, (["--" if fill is None else fill] * min(count, 4)) + (["..."] if count > 4 else []))
 
     def d_incbin(self, args, text, frame):
-        arg = after_keyword(text, "INCBIN").split(";")[0]
+        arg = without_comment(after_keyword(text, "INCBIN"))
         opt = None
         if not self.pasmo_syntax:
             # INCBIN file,offset[,length] (pypasmo extension, like sjasmplus). The name is
@@ -1038,7 +1120,7 @@ class Assembler(Z80Encoder):
             start = self.expr(opt[0], required=True)
             end = start + self.expr(opt[1], required=True) if len(opt) > 1 else len(data)
             if end > len(data) or start > len(data):
-                raise AsmError(f"INCBIN: offset and length past the end of {name} ({len(data)} bytes)")
+                raise AsmError(f"INCBIN: offset and length past the end of {readable(name)} ({len(data)} bytes)")
             data = data[start:end]
         self.emit(list(data), list(data[:4]) + (["..."] if len(data) > 4 else []))
 
@@ -1074,11 +1156,11 @@ class Assembler(Z80Encoder):
         self.list_line(None, [])
 
     def d_error(self, args, text, frame):
-        msg = after_keyword(text, ".ERROR").strip()
+        msg = after_keyword(text, ".ERROR").strip(BLANKS)
         raise AsmError(f".ERROR {readable(msg)}")
 
     def d_warning(self, args, text, frame):
-        msg = after_keyword(text, ".WARNING").strip()
+        msg = after_keyword(text, ".WARNING").strip(BLANKS)
         self.warn(readable(msg))
         self.list_line(None, [])
 

@@ -80,7 +80,8 @@ More examples are at the [end of this page](#more-examples).
 - A **comment** starts with `;` and goes to the end of the line (outside of strings).
 - **Lines** end with LF or CR LF (as in Pasmo; other control characters are not line
   ends). A line may start with a decimal line number followed by a space (from old
-  assemblers); it is ignored, before any statement (`10 org 8000h`, `20 include x.asm`).
+  assemblers), or have only the number; it is ignored, before any statement
+  (`10 org 8000h`, `20 include x.asm`).
 - A **label** may end with a colon, but does not have to. A word is a label if it is not
   an instruction, a directive or a macro name; the indentation does not matter, also an
   instruction or a directive may start in the first column:
@@ -94,6 +95,8 @@ More examples are at the [end of this page](#more-examples).
   the value of the expression instead (`size equ 10`), on a `DEFL` line too, but it can be
   defined again (`n defl n+1`).
 - A label on an `ORG` line gets the new address (`start org 100h` → start = 100h).
+- *(pypasmo extension)* `IF`, `IFDEF`, `IFNDEF`, `IFB`, `IFNB` and `ENDIF` may have a label
+  too (`check: if DEBUG`), its value is `$` as on other lines; not `ELSE` and `ELSEIF`.
 - `INCLUDE file` reads another source file at this place. `END` ends the whole source:
   the lines after it are not read (`END` in an included file ends the main file too, as
   in Pasmo).
@@ -137,7 +140,7 @@ hexadecimal.
   is 00xxh (`'é'` in a Latin-1 file = 00E9h); in Pasmo it depends on the C compiler,
   the Windows build gives FFE9h. In `DB` it is E9h in both.
 - Source files are read **as bytes**, like Pasmo does: the text of a string goes to the
-  output byte for byte, so `DB "é"` in a UTF-8 file gives C3h A9h, in a Latin-1 or
+  output byte for byte (only a UTF-8 mark, BOM, at the start of a file is skipped), so `DB "é"` in a UTF-8 file gives C3h A9h, in a Latin-1 or
   CP1250 file one byte. The listing keeps the bytes of the source too.
 
 ## Expressions
@@ -152,7 +155,7 @@ The precedence is **exactly as in Pasmo**, from the highest:
 | 1 | `( )`, numbers, symbols, `$`, `DEFINED x`, `NUL ...` |
 | 2 | `*` `/` `MOD` `%` `SHL` `<<` `SHR` `>>` |
 | 3 | `+` `-` (binary) |
-| 4 | `EQ =` `NE !=` `LT <` `LE <=` `GT >` `GE >=` |
+| 4 | `EQ =` `==` *(pypasmo)* `NE !=` `LT <` `LE <=` `GT >` `GE >=` |
 | 5 | `NOT ~` `!` and unary `+` `-` |
 | 6 | `AND &` |
 | 7 | `OR \|` `XOR` |
@@ -161,11 +164,20 @@ The precedence is **exactly as in Pasmo**, from the highest:
 | 10 | `HIGH` `LOW` |
 | 11 | `condition ? a : b` |
 
-Two consequences of Pasmo's rules that pypasmo keeps:
-- `-1+2` is `-(1+2)` = FFFDh, because unary minus binds looser than `+`.
+Consequences of Pasmo's rules that pypasmo keeps:
+- `-1+2` is `-(1+2)` = FFFDh, because unary minus binds looser than `+`. So `-X-1` is
+  `-(X-1)`, not `(-X)-1`, and `-X = 5` is `-(X = 5)`. pypasmo keeps the value and gives a
+  warning *(pypasmo extension)*. Write `0-X-1` for `(-X)-1`, or `-(X-1)` when you mean that;
+  both are without the warning.
+- `~X+1` is `~(X+1)` and `NOT X+1` is `NOT (X+1)` for the same reason, with the same warning.
+  Write `0+(~X)+1` or `~(X+1)`. `~` warns before every operator of the levels 2 to 4 (also
+  `~X*2`), `NOT` only before `+` and `-`: `NOT X = 5`, `NOT X = Y+1` and `NOT 1 SHL 3` are
+  usual.
 - `HIGH x+1` is `HIGH(x+1)`.
 
 A unary operator can not follow a binary one (`2*-1` is an error, as in Pasmo 0.5.5).
+
+A shift by 16 or more bits gives 0.
 
 `&&`, `||` and `?:` are short circuit: the part that is not evaluated may contain undefined
 symbols or a division by zero.
@@ -248,6 +260,11 @@ clear:  ld b,0
 - Undocumented `IXH IXL IYH IYL` and `SLL`, as in Pasmo.
 - **pypasmo extensions:** `OUT (C),0` (ED 71) and `IN F,(C)` / `IN (C)` (ED 70). Pasmo does
   not know them, so pypasmo prints a warning. For portable code use `DB 0EDh,71h`.
+- **pypasmo extension:** the undocumented instructions that also store the result in a
+  register: `RLC (IX+d),r`, the same with `RRC RL RR SLA SRA SLL SRL`, and
+  `RES n,(IX+d),r`, `SET n,(IX+d),r` (also with IY; r = `A B C D E H L`). `RLC (IX+5),B`
+  (DD CB 05 00) does `RLC (IX+5)` and `LD B,(IX+5)` in 23 T-states. With a warning too,
+  because Pasmo does not know them.
 - Invalid combinations (`LD H,IXL`, `ADD IX,IY`, `EX DE,IX`, `JP (IX+d)`, ...) are errors.
 - Indirection is written with `( )` or `[ ]`: `LD A,(1234h)`, `LD A,[1234h]`.
 - Like Pasmo: where an indirection does not exist, parentheses are taken as an expression
@@ -273,6 +290,7 @@ files are in the folder `..._results` next to it):
 |---|---|---|
 | [hello_spectrum.asm](../tests/output_formats/zx_spectrum/hello_spectrum.asm) | ZX Spectrum 48K | ROM calls, a loop, waiting for a key, back to Basic |
 | [hello_spectrum128.asm](../tests/output_formats/zx_spectrum/hello_spectrum128.asm) | ZX Spectrum 128K | `BANK`, `BANK_OF`, paging the RAM banks |
+| [hello_screen128.asm](../tests/output_formats/zx_spectrum/hello_screen128.asm) | ZX Spectrum 128K | `TAPE_BLOCK`, a loading screen on the tape |
 | [hello_zx81.asm](../tests/output_formats/zx81/hello_zx81.asm) | ZX81 | `D_ZX81` texts in the ZX81 character set |
 | [hello_cpc.asm](../tests/output_formats/cpc/hello_cpc.asm) | Amstrad CPC | firmware calls |
 | [hello_msx.asm](../tests/output_formats/msx/hello_msx.asm), [hello_msx_rom.asm](../tests/output_formats/msx/hello_msx_rom.asm) | MSX | a `BLOAD` program, a cartridge ROM with its header |

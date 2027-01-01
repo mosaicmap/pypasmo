@@ -114,11 +114,36 @@ pypasmo:
 
 | Tool | What it does |
 |---|---|
+| `fuzz_pasmo.py` | compares pypasmo with the real Pasmo on random sources, see [Fuzzing](#fuzzing) |
 | `pasmo_wsl.py` | runs a Pasmo built under WSL from Windows (for `compare_with_pasmo.py`) |
 | `check_tstates.py` | checks the T-states of the listing against the SkoolKit Z80 simulator |
 | `make_sna_template.py` | makes the ZX Spectrum Basic state of <nobr>`--sna-48k`</nobr> |
 | `make_cpc_sna_template.py` | makes `pypasmo/cpc_state.py`, the CPC Basic state of <nobr>`--sna-cpc6128`</nobr> / <nobr>`--sna-cpc464`</nobr>, from emulator snapshots |
 | `plus3run.py` | runs a Spectrum +3 (its ROMs, e.g. from JSpeccy, with a simple floppy controller) with a <nobr>`--dsk-plus3`</nobr> image and prints the screen: "Loader" runs the loader and the code |
+
+### Fuzzing
+
+`tools/devel/fuzz_pasmo.py` makes thousands of small random sources (instructions,
+expressions, numbers, random characters, macro arguments, nested `IF` / `REPT` / `MACRO`),
+assembles each with pypasmo and with the real Pasmo 0.5.5 and compares the code and the
+symbols. It finds combinations that nobody would think of writing into a test. Run it before
+a release and after a change in the lexer, expressions, macros, directives or instructions
+(about half a minute):
+
+```
+python tools/devel/fuzz_pasmo.py
+```
+
+- On Windows it needs WSL with `python3`, `g++` and `make`; the first run builds Pasmo there
+  into `~/.cache/pypasmo_fuzz`. `--no-pasmo` works without it, but finds only crashes.
+- The differences of [Differences from Pasmo](pasmo-differences.md) are counted as
+  "documented"; look only at **UNEXPLAINED** and **CRASH** (`--shrink` makes the source of
+  an UNEXPLAINED one shorter).
+- Each of them is either a bug (write a normal test with the short source, then fix it), or
+  a difference to document, and to add to the table `KNOWN` in the script.
+- The sources are different each time. `--seed N` (printed at the start) repeats a run.
+
+All options: `python tools/devel/fuzz_pasmo.py --help`.
 
 Earlier with Pasmo 0.5.4.beta2 (the newest Windows build) the differences were the
 0.5.5 features (Amsdos name padding, Intel HEX end record, `$` in names, `DB ?` ...).
@@ -144,6 +169,30 @@ needed):
 `pypasmo/__init__.py`, as `X.Y.Z` or a pre-release such as `0.7.0b1` (beta 1; the form
 of PEP 440, which PyPI and the file names use). The folder `tools/` is not in any release
 file.
+
+### Tapes as sound
+
+`tools/tape2wav.py` converts `.tap`, `.tzx`, `.pzx` and `.cdt` to `.wav` and a `.wav` back to
+a tape file: the standard ZX Spectrum blocks, or with `--pulses` *(early version)* the lengths
+of all pulses, for turbo loaders. See [Tapes as sound](tape2wav.md). All
+options and limits: `python tools/tape2wav.py --help`. Its tests (`Tape2Wav`) are skipped when
+`tools/` is missing, as in the release files.
+
+Run these after a change of `tape2wav.py`. They are in `tools/devel/tape2wav/`:
+
+| Tool | What it does |
+|---|---|
+| `check.py` | converts real `.tzx` tapes to sound and back, and compares the blocks and the pulses |
+| `load.py` | loads the converted tapes in a simulated Spectrum and compares the screens (needs [SkoolKit](https://skoolkit.ca/)) |
+| `fuzz.py` | converts damaged files: an error message is right, a Python traceback is a bug |
+
+The tapes are not in the repository, because they are games of other authors, and neither is any
+`.wav`. Put your own `.tzx` files into `_tmp/tape2wav/games/` (git ignores it) or give another
+folder with `--dir`.
+
+```
+python tools/devel/tape2wav/check.py
+```
 
 ### The HTML documentation
 

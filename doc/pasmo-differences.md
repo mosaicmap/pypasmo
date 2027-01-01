@@ -23,7 +23,8 @@ Where nothing is said here, pypasmo behaves like Pasmo 0.5.5.
   at C000h (the fork warns), `--tap-48k` and other formats do not check the ROM area;
   the `--tap-wloader-128k` loader pages bank 0 in at C000h before the start (the fork
   leaves the last loaded bank there, so code of bank 0 at C000h did not run) and ends with
-  "0 OK" (the fork: `STOP`); `--tap-128k` gives an error when `BANK 5` / `BANK 2` at C000h
+  "0 OK" (the fork: `STOP`), and its `CLEAR` is never above BFFFh (in the fork the Basic
+  stack was paged out when all the code was higher than C000h); `--tap-128k` gives an error when `BANK 5` / `BANK 2` at C000h
   and the code at 4000h / 8000h write the same byte;
   `--memmap` prints its own, shorter table (the fork dumps its internal page and bank
   structures).
@@ -41,15 +42,40 @@ Where nothing is said here, pypasmo behaves like Pasmo 0.5.5.
   `INCBIN` with offset and length (see [Directives](directives.md#pypasmo-directives)).
   They are not reserved words, so Pasmo sources that use these names still assemble,
   except a line with the bare word as a label without colon (`--pasmo-syntax-055` turns
-  the directives off). Every `INCBIN` line that Pasmo accepts means the same in pypasmo;
+  the directives off). Every `INCBIN` line that Pasmo accepts means the same in pypasmo
+  (except a `;` in a name, see below);
+- a `;` in a file name without quotes starts a comment (`INCBIN a.bin;x`), in Pasmo it is a
+  part of the name; write such a name in quotes;
 - labels starting with a dot are local labels (see
   [Local labels](source-format.md#local-labels-name-pypasmo-extension-like-sjasmplus)); in
   Pasmo they are normal names. Off with `--pasmo-syntax-055`;
-- `OUT (C),0` and `IN F,(C)` are assembled with a warning;
+- `OUT (C),0` and `IN F,(C)` are assembled with a warning, and so are the undocumented
+  `RLC (IX+d),r`, `RES n,(IX+d),r`, `SET n,(IX+d),r` ... (see
+  [Instructions](source-format.md#instructions)); in Pasmo they are errors;
 - a number above FFFFh (`70000`, `12345h`) is an error, Pasmo silently truncates it;
-- an extra warning that Pasmo does not give: a byte value outside -256..255 (Pasmo
-  silently takes the low byte). With `--werror` such a source fails in pypasmo, although
-  Pasmo accepts it;
+  `0x0x10` is an error too (10h in Pasmo);
+- a shift by 32 or more bits gives 0; Pasmo leaves it to the C++ compiler (on a PC
+  `1 SHL 32` is 1);
+- a line number must be followed by a space (`10 nop`); Pasmo also takes `10nop`;
+- `IFDEF`, `IFNDEF` and `DEFINED` with a label that is defined later in the source: the
+  label is not defined yet, always. In Pasmo it is so too, but when the source needs a 3rd
+  pass (an `x EQU y` with a later `y` anywhere in it), the same label counts as defined;
+- an extra operand after `RET` or `ORG` (`RET 7`, `RET BC`, `ORG 5 6`) is an error, Pasmo
+  ignores it;
+- `##` in a macro pastes a parameter as it is written: `lbl##p` with `p` = 1 is `lbl1`, in
+  Pasmo `lbl0001` (it pastes a number as 4 hexadecimal digits);
+- a comma inside `( )` or `[ ]` does not divide the arguments of a macro or the values of
+  `IRP`: `m (1,2),3` has two arguments, in Pasmo three, `(1`, `2)` and `3`;
+- a `MACRO`, `REPT` or `IRP` after a label with a colon (`m2: MACRO`) inside another such
+  block belongs to its own `ENDM`; Pasmo does not see it and ends the outer block at the
+  first `ENDM`;
+- extra warnings that Pasmo does not give: a byte value outside -256..255 (Pasmo silently
+  takes the low byte) and a unary `-`, `~` or `NOT` whose operand goes on (`-X-1` is `-(X-1)`,
+  `~X+1` is `~(X+1)`, the value is the same as in Pasmo). With `--werror` such a source fails in pypasmo,
+  although Pasmo accepts it;
+- Pasmo always warns about unused symbols (`Var X is never used`), pypasmo only with
+  `--warn-unused`, so `--werror` alone does not fail because of them (see
+  [Unused labels](command-line.md#unused-labels));
 - `INCLUDE` also searches the directory of the including file, `INCBIN` the directory
   of the main file (Pasmo: the current directory and `-I` directories only);
 - `LD (HL),IXL` and similar (an index half register with `(HL)`) is an error, because
@@ -69,8 +95,9 @@ Where nothing is said here, pypasmo behaves like Pasmo 0.5.5.
   is `IX+1`. Pasmo computes `IX-(12+13)` = `IX-25` (a bug, fixed the same way in the
   0.5.5.paged fork by Jouni Korhonen). The range is -128..255 like in Pasmo;
 - with `--tap-48k`, `--cdt` and the other tape / disk formats, code that fills the whole
-  64 KB is an error (Pasmo writes a header with length 0); `--bin` and `--hex` write all
-  of it (Pasmo writes an empty file / only the end record);
+  64 KB is an error (Pasmo writes a header with length 0), and so is a block of 65534 or 65535
+  bytes on a ZX Spectrum tape (its length would not fit in 16 bits); `--bin` and `--hex` write
+  all 64 KB (Pasmo writes an empty file / only the end record);
 - a source without code gives an empty `--bin` file (Pasmo writes 2 zero bytes); `--trs`
   writes only the transfer record (Pasmo also a load record of 2 bytes at FFFFh);
   `--tap-48k`, `--tap-wloader-48k`, `--tzx-48k`, `--tzx-wloader-48k` and `--plus3dos`
@@ -79,7 +106,12 @@ Where nothing is said here, pypasmo behaves like Pasmo 0.5.5.
   name as a file name, `a.asm a.bin -d` writes the symbols to a file `-d`); `-1` (debug
   output of all passes in Pasmo) is ignored;
 - a few things that Pasmo rejects are accepted: a forward reference in `IM` / `RST`,
-  `##` that pastes a parameter onto a word in a macro (`lbl##p:`), a label before `ENDM`;
+  `##` that pastes parts of a number in a macro (`p##0h`), a label before `ENDM`, `IF`,
+  `IFDEF`, `IFNDEF`, `ENDIF` and `INCLUDE`, the operator `==` (the same as `=`), `[n]`
+  for a value where no memory form exists (`OR [5]`, as `OR (5)`, with the same warning),
+  `NUL` in brackets that are a whole operand (`LD A,(NUL x)`), `JR` / `DJNZ` by
+  exactly -128 bytes (`JR $-126`), `LOCAL _name` with `--alocal`, a UTF-8 mark (BOM) at
+  the start of a file;
 - the number of passes is not limited to 3;
 - the messages are not word for word the same as Pasmo's.
 

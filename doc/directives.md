@@ -69,7 +69,7 @@ All directives by what they are for; the last column links to the full descripti
 | `name EQU expr` | constant; can not be redefined; may refer to later symbols |
 | `name DEFL expr` | variable; can be redefined |
 | `DB`, `DEFB`, `DEFM` | bytes and strings; `?` only skips a byte |
-| `DW`, `DEFW` | words (low byte first) |
+| `DW`, `DEFW` | words (low byte first); `?` only skips a word |
 | `DS`, `DEFS n[,fill]` | n bytes (fill 0); `DS n,?` only reserves space |
 | `INCLUDE file` | include source; name in `"..."`, `'...'` or up to a blank; nothing may follow |
 | `INCBIN file` | include a binary file (pypasmo: also a part of it, see [INCBIN](#incbin-with-offset-and-length)) |
@@ -105,7 +105,7 @@ Directives from the Pasmo 0.5.5.paged fork (by Jouni Korhonen), **not in Pasmo 0
 
 | Directive | Description |
 |---|---|
-| `DG pattern` | bit pattern from the Zeus assembler, 8 characters per byte: `.` `-` `_` are 0, any other character is 1, spaces are ignored, may be in quotes: `DG --XXXX--` = 3Ch, `DG "X.X.X.X."` = AAh |
+| `DG pattern` | bit pattern from the Zeus assembler, 8 characters per byte: `.` `-` `_` are 0, any other character is 1, spaces are ignored, may be in quotes: `DG --XXXX--` = 3Ch, `DG "X.X.X.X."` = AAh; `##` in the pattern are two ones also in a macro |
 | `DUP n` / `EDUP` | the same as `REPT n` / `ENDM` (from sjasm) |
 | `STRUCT name` / `ENDS` | defines offsets, no code, see [STRUCT](#struct) |
 | `BANK n` | the code at C000h-FFFFh goes to RAM bank n (0..7) of the ZX Spectrum 128K, see [BANK](#bank-zx-spectrum-128k) |
@@ -188,7 +188,7 @@ Directives of pypasmo, **not in Pasmo 0.5.5** (from MACRO-80 and sjasmplus):
 | `D_ZX81` | like `DB`, the strings in the ZX81 character set, see [ZX81](machines/zx81.md#the-zx81-character-set): `D_ZX81 "Hi", 76h` = `2D AE 76` |
 | `D_ZX81I` | the same, all inverse except lower case letters: `D_ZX81I "Hi 1"` = `AD 2E 80 9D` |
 | `DC_ZX81` | like `D_ZX81`, bit 7 (inverse) in the last character of each string, as in the keyword table of the ZX81 ROM: `DC_ZX81 "RUN"` = `37 3A B3`; an inverse character before the end is an error |
-| `TAPE_BLOCK "name",start,length` | a CODE block of the assembled code on the tape (<nobr>`--tap-48k`</nobr>, <nobr>`--tap-wloader-48k`</nobr>, <nobr>`--tzx-48k`</nobr>, <nobr>`--tzx-wloader-48k`</nobr>, <nobr>`--pzx-48k`</nobr>, <nobr>`--pzx-wloader-48k`</nobr>), see [ZX Spectrum](machines/zx-spectrum.md#several-blocks-on-a-tape) |
+| `TAPE_BLOCK "name",start,length[,bank]` | a CODE block of the assembled code on the tape (all the 48K and 128K tapes, `.tap`, `.tzx`, `.pzx`), see [ZX Spectrum](machines/zx-spectrum.md#several-blocks-on-a-tape); `bank` is for the RAM banks of the 128K, see [128K](machines/zx-spectrum-128k.md#own-blocks-on-a-128k-tape) |
 | `TAPE_BLOCK_SCREEN "name"[,"file"]` | the screen 4000h-5AFFh (6912 bytes) as a block for `LOAD "" SCREEN$`; with a file the picture is put there first, see [ZX Spectrum](machines/zx-spectrum.md#several-blocks-on-a-tape) |
 | `TAP_INCLUDE file` | the blocks of a `.tap` file unchanged on the tape (e.g. an own Basic loader), see [ZX Spectrum](machines/zx-spectrum.md#several-blocks-on-a-tape) |
 | `DISPLAY "text", expr, ...` | print texts and values (decimal and hex) to the standard output in the last pass, so labels defined later can be used: `DISPLAY "free: ", 0FFFFh-$` gives `free: 4660 (1234h)` (like sjasmplus) |
@@ -205,7 +205,8 @@ These words are **not reserved**: a source for Pasmo that uses them as labels or
 names still assembles. `align: db 1`, `align equ 4`, `align nop` (a label without colon
 before an instruction) define a label, a macro named `align` is called instead of the
 directive. Only a line with the bare word (`phase` as a label without colon and nothing
-after it) is read as the directive; `--pasmo-syntax-055` turns all of them off.
+after it) is read as the directive, and `IFB` / `IFNB` also before an instruction (it may
+be the macro argument: `ifb nop`); `--pasmo-syntax-055` turns all of them off.
 
 `--pasmo-syntax-055` turns off all pypasmo directives, the default values of macro
 parameters, the `INCBIN` offset, the `.name` local labels and the fork directives `DG`,
@@ -224,7 +225,7 @@ continues after them:
         org 8000h
 start:  ld hl,copy          ; copy from (800Eh) ...
         ld de,routine       ; ... to FE00h
-        ld bc,end-routine
+        ld bc,routine_end-routine
         ldir
         jp routine
 copy:
@@ -234,7 +235,7 @@ routine: ld a,(data)        ; 3A 08 FE: data is FE08h
         ld (data),a
         ret
 data:   db 0
-end:
+routine_end:
         dephase             ; $ = 8017h again
 ```
 
@@ -252,7 +253,8 @@ end:
 0), length bytes (default: to the end). The file name is read as in Pasmo (unquoted: up to
 a blank), so the comma goes after quotes or a blank: `INCBIN "a.scr",6144`,
 `INCBIN a.scr, 6144` (`INCBIN a.scr,6144` is the file `a.scr,6144`, as in Pasmo). Every
-`INCBIN` line that Pasmo accepts means the same in pypasmo.
+`INCBIN` line that Pasmo accepts means the same in pypasmo, except a `;` in a name without
+quotes, which starts a comment.
 
 ## Macros
 
@@ -266,6 +268,8 @@ set_reg MACRO reg, value        ; or:  MACRO set_reg, reg, value
 
 - A missing argument is empty (test it with `IF NUL param`, or `IFB param`). Extra
   arguments can be reached with `.SHIFT`.
+- The arguments are divided by commas; a comma in a string or inside `( )` or `[ ]` does
+  not count (in Pasmo only in a string).
 - *(pypasmo extension)* A parameter can have a default value, used when the argument
   is missing or empty: `fill MACRO val, n=2, reg=a` - `fill 5` is `fill 5, 2, a`,
   `fill 9, , b` is `fill 9, 2, b`. The default is text up to the next comma (commas in
@@ -275,7 +279,7 @@ set_reg MACRO reg, value        ; or:  MACRO set_reg, reg, value
   `IF`. A parameter with a default value is not blank.
 - `EXITM` ends the macro expansion, or ends a `REPT` / `IRP` early.
 - `ENDM` also closes unterminated `IF`s inside the macro.
-- `##` joins identifiers (`lbl##n`).
+- `##` joins identifiers (`lbl##n`); in a string it is normal text.
 - Parameters of an outer macro are replaced inside `REPT` and `IRP` too.
 - Inside a macro, `.name` local labels are local to each expansion (like `LOCAL`).
 - A macro parameter written twice (`m MACRO x, x`) is an error (Pasmo silently uses the

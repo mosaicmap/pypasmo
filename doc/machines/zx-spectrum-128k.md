@@ -7,6 +7,7 @@ is different on the 128K (the RAM banks) and on the +3 (the disk).
 - [Spectrum 128K](#spectrum-128k)
 - [A 128K example](#a-128k-example)
 - [128K output](#128k-output)
+- [Own blocks on a 128K tape](#own-blocks-on-a-128k-tape)
 - [128K snapshots](#128k-snapshots)
 - [The 128K Basic loader](#the-128k-basic-loader)
 - [Spectrum +3](#spectrum-3)
@@ -145,13 +146,49 @@ Blocks of --tap-128k / --tap-wloader-128k (bank, start, length):
 - Without `BANK` (or with `BANK 0` only) `--tap-128k`/`--tap-wloader-128k` give the same
   file as `--tap-48k`/`--tap-wloader-48k` (and the `.tzx` / `.pzx` ones the same as the 48K
   ones).
-- `TAPE_BLOCK` with a 128K tape is an error (not done yet).
+- With `TAPE_BLOCK`, `TAPE_BLOCK_SCREEN` or `TAP_INCLUDE` the 128K tapes have only the
+  listed blocks, see [Own blocks on a 128K tape](#own-blocks-on-a-128k-tape).
 - Code at 0000h-3FFFh is an error (ROM); banked code with other formats is an error.
 - `--tap-128k` makes a separate block when one bank has code both at its fixed address
   and at C000h (the fork warns); it gives an error when `BANK 5` / `BANK 2` at C000h and
   the code at 4000h / 8000h write the same byte.
 - `--memmap` prints the used part of each 16 KB page, the banks and the blocks of
   `--tap-128k` (see [Command line](../command-line.md#options)).
+
+### Own blocks on a 128K tape
+
+*(pypasmo extension, early version)* [`TAPE_BLOCK`, `TAPE_BLOCK_SCREEN` and
+`TAP_INCLUDE`](zx-spectrum.md#several-blocks-on-a-tape) work with all the 128K tapes too:
+the tape has only the listed blocks, in the order of the directives and with their own
+names. So a 128K game can have a loading screen:
+
+```
+        tape_block_screen "picture", "picture.scr"
+        tape_block "main", start, main_end - start
+        tape_block "level1", level1, level1_end - level1        ; bank 1
+        tape_block "level2", level2, level2_end - level2        ; bank 3
+```
+
+```
+python -m pypasmo --tap-wloader-128k game.asm game.tap
+```
+
+- **The bank** of a block at C000h-FFFFh is the bank of the first label in `start` (as
+  `BANK_OF` gives it). Without a label there, or with one in another 16 KB
+  (`main + 4000h`), write it after the length: `tape_block "level2", 0C000h, 4000h, 3`. A
+  block without either is an error when the program uses `BANK`, and so is a block with no
+  code in its bank.
+- A block that starts below C000h needs no bank (4000h-7FFFh is always bank 5,
+  8000h-BFFFh bank 2, also the code that `BANK 5` / `BANK 2` put there). When it goes on
+  past C000h, the rest is in bank 0.
+- The loader pages in the bank of each block and loads it, with the screen also without
+  the "Bytes: name" messages over the picture, see
+  [The 128K Basic loader](#the-128k-basic-loader). `CLEAR` does not count the screen.
+- The CODE blocks of `TAP_INCLUDE` are loaded into bank 0 (when they are at C000h or
+  above).
+- Without code in `BANK 1`-`BANK 7` the tape is the same as the 48K one.
+
+A complete example is `tests/output_formats/zx_spectrum/hello_screen128.asm`.
 
 ### 128K snapshots
 
@@ -162,8 +199,10 @@ Blocks of --tap-128k / --tap-wloader-128k (bank, start, length):
   10h: bank 0 at C000h), so the program can page the banks itself (`BANK n` puts the code
   into bank n). `RET` returns to 48 BASIC (example:
   `tests/output_formats/zx_spectrum_results/hello_spectrum128.sna`).
-- Keep the stack below C000h (code from C000h on gives RAMTOP FF57h, then the Basic stack
-  is in bank 0 and paging another bank in would take it away).
+- The stack has to be below C000h, or paging another bank in takes it away. With code in
+  `BANK 1`-`BANK 7` RAMTOP is therefore never above BFFFh, also when all the code is higher.
+  Without it RAMTOP is start-1: a program that pages the banks itself and starts above
+  C000h has to set its own stack.
 - `--z80-128k`: the state of `--sna-128k` as `.z80` (version 3, machine 128K, port
   7FFDh in the header, pages 3-10 = banks 0-7).
 - Errors: the same as for the [48K snapshots](zx-spectrum.md#snapshot-errors), and also
@@ -194,7 +233,13 @@ pypasmo it looks like this:
   there, so code of bank 0 at C000h did not run). Without `END address` there is no
   `RANDOMIZE USR VAL "entry"`. The loader ends with "0 OK" (the fork: `STOP`).
 - `DATA` lists the bank of each CODE block in the order on the tape, 8 is the end mark
-  (for the example above: `DATA VAL "1",VAL "2",VAL "8"`).
+  (for the example above: `DATA VAL "1",VAL "2",VAL "8"`). A `TAPE_BLOCK` below C000h
+  has 0 there, because it does not matter which bank is at C000h.
+- `CLEAR` is never above BFFFh (49151), also when all the code is higher: the Basic stack
+  must not be in the memory that the loader pages out.
+- With a loading screen (`TAPE_BLOCK_SCREEN`) line 20 also has `POKE VAL "23739",VAL "111"`
+  (no "Bytes: name" messages over the picture) and line 60 `POKE VAL "23739",VAL "244"`
+  (the value of the ROM again) before the start.
 - `RANDOMIZE USR` calls the machine code without printing anything; `VAL "n"` stores a
   number in fewer bytes than the normal form.
 
@@ -258,7 +303,7 @@ bytes, 180 KB, the CP/M file system of the +3; the common part is in
 ## Trying it in an emulator
 
 **Files:** `tests/output_formats/zx_spectrum_results/hello_spectrum128.tap`, `.tzx`, `.pzx`,
-`.sna`, `.z80` (128K) and `hello_spectrum.dsk` (+3). The emulators are listed on the
+`.sna`, `.z80`, `hello_screen128.tap` (128K) and `hello_spectrum.dsk` (+3). The emulators are listed on the
 [48K page](zx-spectrum.md#trying-it-in-an-emulator); the online JSSpeccy and ZX Play
 (also on a phone) and Fuse, JSpeccy and ZEsarUX have the 128K, Fuse and ZEsarUX the +3
 with disks.
@@ -267,7 +312,8 @@ with disks.
   128 BASIC); the snapshots run at once. The `.tzx` and `.pzx` (**IN DEVELOPMENT**) hold
   the same blocks as the `.tap`; Fuse and ZEsarUX read both.
 - **Expected result** (`hello_spectrum128`): the texts from the banks 1 and 3, then
-  `0 OK, 110:1`.
+  `0 OK, 110:1`. `hello_screen128.tap`: colour stripes during the loading and 2 seconds
+  after it, then the texts from the banks 1 and 3.
 - After a tape loaded with "Tape Loader" ends, a key goes back to the Tape Loader screen
   and the menu; this is what the 128K ROM does for every tape (also a 48K one). With
   `LOAD ""` typed in 128 BASIC, it goes back to 128 BASIC (the loader is listed).
@@ -288,6 +334,14 @@ and the Basic loader `DISK`). No online +3 emulator with disks was found, so use
 `CAT` shows the files `DISK` and `HELLO.BIN` on the disk.
 
 ## Example files
+
+**A tape with a loading screen:** `tests/output_formats/zx_spectrum/hello_screen128.asm`
+(`TAPE_BLOCK_SCREEN`, `TAPE_BLOCK` with blocks in the banks 1 and 3), the ready file
+`hello_screen128.tap`:
+
+```
+python -m pypasmo --tap-wloader-128k hello_screen128.asm hello_screen128.tap
+```
 
 **Source:** `tests/output_formats/zx_spectrum/hello_spectrum128.asm` (128K: `BANK`, texts
 in banks 1 and 3 at C000h); the ready files `hello_spectrum128.tap`, `.tzx`, `.pzx`, `.sna`,

@@ -20,6 +20,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 TITLE = "pypasmo documentation"
+# made when an example is used (by its tasks and by DeZog), not a part of the documentation
+GENERATED = re.compile(r"^doc/examples/.*(\.(sna|sld)$|/\.tmp/)")
 
 # style.css, used by all pages (the colours swap in the dark mode of the browser)
 CSS = """\
@@ -292,7 +294,8 @@ class Converter:
         self.sources = [Path("README.md")] + sorted(
             p.relative_to(ROOT) for p in (ROOT / "doc").rglob("*.md"))
         self.files = sorted(p.relative_to(ROOT) for p in (ROOT / "doc").rglob("*")
-                            if p.is_file() and p.suffix != ".md")
+                            if p.is_file() and p.suffix != ".md"
+                            and not GENERATED.search(p.relative_to(ROOT).as_posix()))
 
     def published(self, rel):
         return rel in self.sources or rel in self.files

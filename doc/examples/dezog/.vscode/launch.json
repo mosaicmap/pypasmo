@@ -1,0 +1,39 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "type": "dezog",
+            "request": "launch",
+            "name": "DeZog: hello48 (ZX Spectrum 48K)",
+            "remoteType": "zsim",
+            "zsim": { "preset": "spectrum", "memoryModel": "ZX48K" },
+            "sjasmplus": [
+                {
+                    "path": "hello48.sld",
+                    "srcDirs": [""]
+                }
+            ],
+            "load": "hello48.sna",
+            "preLaunchTask": "pypasmo: hello48",
+            "startAutomatically": false,
+            "rootFolder": "${workspaceFolder}"
+        },
+        {
+            "type": "dezog",
+            "request": "launch",
+            "name": "DeZog: hello128 (ZX Spectrum 128K)",
+            "remoteType": "zsim",
+            "zsim": { "preset": "spectrum", "memoryModel": "ZX128K" },
+            "sjasmplus": [
+                {
+                    "path": "hello128.sld",
+                    "srcDirs": [""]
+                }
+            ],
+            "load": "hello128.sna",
+            "preLaunchTask": "pypasmo: hello128",
+            "startAutomatically": false,
+            "rootFolder": "${workspaceFolder}"
+        }
+    ]
+}
